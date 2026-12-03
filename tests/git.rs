@@ -881,3 +881,33 @@ async fn config_digests_refuse_an_unbounded_worktree_config() {
         untouched
     );
 }
+
+#[tokio::test]
+async fn a_huge_change_is_counted_but_only_the_cap_is_kept() {
+    let (_dir, root) = repo();
+    let git = runner(&root);
+    let line = "x".repeat(99) + "\n";
+    std::fs::write(root.join("README.md"), line.repeat(40_000)).expect("write");
+    let diff = git.diff(None, ByteLimit::new(1000)).await.expect("diff");
+    assert!(diff.patch.len() <= 1000, "{}", diff.patch.len());
+    let original = diff.truncated_from.expect("truncated").get();
+    assert!(original > 4_000_000, "{original}");
+    assert_eq!(diff.changed_files, vec![relative("README.md")]);
+}
+
+#[tokio::test]
+async fn a_tag_spelled_like_the_branch_is_never_merged_in_its_place() {
+    let (_dir, root) = repo();
+    let git = runner(&root);
+    support::checkout_new(&root, "feature");
+    support::commit(&root, "feature.txt", "feature\n");
+    support::checkout(&root, "main");
+    support::checkout_new(&root, "decoy");
+    let decoy = support::commit(&root, "decoy.txt", "decoy\n").to_string();
+    support::checkout(&root, "main");
+    support::create_ref(&root, "refs/tags/feature", &decoy);
+
+    git.merge_ff_only(&branch("feature")).await.expect("ff");
+    assert!(root.join("feature.txt").is_file());
+    assert!(!root.join("decoy.txt").exists());
+}

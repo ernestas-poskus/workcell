@@ -162,7 +162,7 @@ impl Outcome {
 /// # Errors
 ///
 /// Returns [`Error::Process`] when the argv is empty, the program cannot be started, the log file
-/// cannot be created, or waiting for the child fails.
+/// cannot be created (a symlink at the log path is refused), or waiting for the child fails.
 pub async fn run_with_stall(
     spec: ProcessSpec,
     timeout: Timeout,
@@ -278,11 +278,13 @@ async fn run_with_stall_on(
     // Append, never truncate: a run's log path is unique per attempt, but a review reuses one
     // audit log across invocations (the operator's record must not lose the previous verdict).
     // Owner-only: a run's output routinely carries paths, prompts, and tokens the agent printed.
-    // The mode applies when the file is created; an existing log keeps the mode it has.
+    // The mode applies when the file is created; an existing log keeps the mode it has. A symlink
+    // at the log path is refused, so a child that can write the log directory cannot redirect the
+    // next run's output into another file (a shell profile, say).
     let mut options = tokio::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
-    options.mode(0o600);
+    options.mode(0o600).custom_flags(crate::sys::O_NOFOLLOW);
     let log = options
         .open(spec.log_path.as_path())
         .await
@@ -1007,6 +1009,37 @@ mod log_file_tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+}
+
+#[cfg(test)]
+mod log_symlink_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_at_the_log_path_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("profile");
+        std::fs::write(&victim, "original\n").expect("write");
+        let log = dir.path().join("run.log");
+        std::os::unix::fs::symlink(&victim, &log).expect("symlink");
+        let error = run(
+            ProcessSpec {
+                argv: Argv::new(["/bin/sh", "-c", "echo injected"]).expect("argv"),
+                cwd: AbsolutePath::new(dir.path()).expect("cwd"),
+                env: Env::empty(),
+                log_path: LogPath::new(log).expect("log path"),
+            },
+            Timeout::new(Duration::from_secs(10)),
+        )
+        .await
+        .expect_err("a symlinked log is refused");
+        assert!(matches!(error, Error::Io { .. }), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read"),
+            "original\n"
+        );
     }
 }
 

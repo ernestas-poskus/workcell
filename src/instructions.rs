@@ -160,10 +160,8 @@ async fn read_one(
     }
     let cap = max_file_bytes.min(remaining);
     let mut raw = Vec::new();
-    tokio::fs::File::open(&canonical)
-        .await
-        .map_err(|_| ())?
-        .take(cap.saturating_add(1) as u64)
+    let file = open_regular(&canonical).await.ok_or(())?;
+    file.take(cap.saturating_add(1) as u64)
         .read_to_end(&mut raw)
         .await
         .map_err(|_| ())?;
@@ -186,6 +184,22 @@ async fn read_one(
         consumed,
         total_cut,
     ))
+}
+
+/// Open `path` for reading and confirm, on the open handle, that it is a regular file.
+///
+/// The path was checked to be a regular file, but the checkout is writable by a running agent: a
+/// FIFO swapped in afterwards would block a plain `open` forever, and a symlink swapped in would
+/// be followed. A non-blocking open returns at once for a FIFO (the handle is then refused), and
+/// `O_NOFOLLOW` refuses a final-component symlink.
+async fn open_regular(path: &Path) -> Option<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(crate::sys::O_NONBLOCK | crate::sys::O_NOFOLLOW);
+    let file = options.open(path).await.ok()?;
+    let metadata = file.metadata().await.ok()?;
+    metadata.is_file().then_some(file)
 }
 
 /// Truncate a UTF-8 string to at most `max` bytes without splitting a character.
@@ -366,5 +380,41 @@ mod tests {
         let bundle = load(dir.path(), &spec(&["AGENTS.md"], 4, 4)).await;
         assert_eq!(bundle.files[0].body, "1234");
         assert!(!bundle.files[0].truncated);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("AGENTS.md");
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), open_regular(&fifo))
+                .await
+                .expect("opening a FIFO must not block")
+                .is_none()
+        );
+        let bundle = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            load(dir.path(), &spec(&["AGENTS.md"], 1024, 1024)),
+        )
+        .await
+        .expect("load must not block");
+        assert_eq!(paths(&bundle.missing), vec!["AGENTS.md"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_final_symlink_is_not_followed_by_the_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = write(dir.path(), "real.md", "real\n");
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(open_regular(&link).await.is_none());
+        assert!(open_regular(&target).await.is_some());
     }
 }

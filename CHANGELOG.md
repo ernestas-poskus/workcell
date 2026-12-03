@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Security:** `RepoSpec::prepare`/`prepare_with`/`remote_base` resolve the remote base as
+  `refs/remotes/<remote>/<base>`. The short `<remote>/<base>` resolved a local branch with that
+  spelling first, so a planted `refs/heads/origin/main` became the base of every new worktree and
+  the integration checkout was fast-forwarded to it. The fast-forward now moves to the commit that
+  was already resolved and checked (`Git::merge_ff_only_to`, new).
+- **Security:** `Git::merge`, `merge_or_abort` and `merge_ff_only` resolve their branch as
+  `refs/heads/<name>`, else `refs/remotes/<name>`, never through Git's DWIM lookup, where a tag
+  with the same name wins over the branch.
+- **Security:** `gc` checks merge state on `refs/heads/<branch>` and `refs/heads/<base>`. A tag
+  named like the base made unmerged work look merged, and gc deleted it. The integration checkout
+  is never a gc candidate, even when the worktree root contains it.
+- **Security:** a run log path that is a symlink is refused (`O_NOFOLLOW`). Otherwise a child
+  that can write the log directory could redirect the next run's output into another file.
+- **Security:** an instruction file is opened non-blocking and without following a final
+  symlink, then checked on the open handle, so a FIFO swapped in after the check can no longer
+  hang the loader.
+- `Git::diff` keeps at most the cap of patch bytes in memory and counts the rest;
+  `truncated_from` reports the full size.
+- Userinfo embedded in a remote URL is percent-decoded before it is sent.
+- A credential helper request carries the path only when `credential.useHttpPath` is set (or for
+  non-HTTP schemes), as Git does; it was always sent.
 - **Security:** a `credential.<url>.helper` now matches the fetch URL as Git does (scheme, host
   label by label with `*` wildcards, port, user, and whole path segments). It previously matched
   by text prefix or substring, so a helper scoped to `https://example.com` also answered for

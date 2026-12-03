@@ -219,6 +219,9 @@ impl Git {
     }
 
     /// Fast-forward to `reference`; a diverged history is an error.
+    ///
+    /// `reference` is the local branch `refs/heads/<reference>`, or else the remote-tracking
+    /// branch `refs/remotes/<reference>`; a tag or other ref with the same spelling is never used.
     pub async fn merge_ff_only(&self, reference: &BranchName) -> Result<()> {
         let root = self.root.clone();
         let reference = reference.clone();
@@ -229,9 +232,29 @@ impl Git {
         .await
     }
 
+    /// Fast-forward the current branch to `commit`; a diverged history is an error.
+    ///
+    /// Unlike [`Git::merge_ff_only`] nothing is looked up by name, so a caller that has already
+    /// resolved and checked a commit moves to exactly that commit.
+    pub async fn merge_ff_only_to(&self, commit: &CommitId) -> Result<()> {
+        let root = self.root.clone();
+        let commit = commit.clone();
+        self.run(GitOperation::MergeFfOnly, move || {
+            let repo = open(root.as_path())?;
+            let oid = Oid::from_str(commit.as_str())
+                .map_err(|error| git_error(GitOperation::MergeFfOnly, error))?;
+            let target = repo
+                .find_commit(oid)
+                .map_err(|error| git_error(GitOperation::MergeFfOnly, error))?;
+            fast_forward_to(&repo, &target, commit.as_str())
+        })
+        .await
+    }
+
     /// Merge `reference`, creating a merge commit for a non-fast-forward history.
     ///
     /// The merge commit message is `Merge branch '<reference>'`; there is no editor to consult.
+    /// `reference` resolves as in [`Git::merge_ff_only`].
     pub async fn merge(&self, reference: &BranchName) -> Result<()> {
         let root = self.root.clone();
         let reference = reference.clone();
@@ -850,21 +873,29 @@ impl Git {
                 )
                 .into_owned()
             };
+            // Only the bytes the cap can keep are stored; the rest is counted, so a huge change
+            // reports its size without being held in memory.
+            let keep = max_patch_bytes.get();
             let mut patch: Vec<u8> = Vec::new();
+            let mut total: u64 = 0;
+            let mut append = |bytes: &[u8]| {
+                total = total.saturating_add(bytes.len() as u64);
+                let room = keep.saturating_sub(patch.len());
+                patch.extend_from_slice(&bytes[..bytes.len().min(room)]);
+            };
             diff.print(DiffFormat::Patch, |_delta, _hunk, line| {
                 // `DiffLine::content` omits the `+`/`-`/space origin column that a unified patch
                 // carries; add it back for content lines.
                 if matches!(line.origin(), '+' | '-' | ' ') {
-                    patch.push(line.origin() as u8);
+                    append(&[line.origin() as u8]);
                 }
-                patch.extend_from_slice(line.content());
+                append(line.content());
                 true
             })
             .map_err(|error| git_error(GitOperation::Diff, error))?;
             let mut patch = String::from_utf8_lossy(&patch).into_owned();
-            let truncated_from = (patch.len() > max_patch_bytes.get()).then_some(ByteSize::new(
-                u64::try_from(patch.len()).unwrap_or(u64::MAX),
-            ));
+            let truncated_from =
+                (total > keep as u64 || patch.len() > keep).then_some(ByteSize::new(total));
             if truncated_from.is_some() {
                 let mut end = max_patch_bytes.get().min(patch.len());
                 while end > 0 && !patch.is_char_boundary(end) {
@@ -1237,7 +1268,7 @@ fn worktree_names(repo: &Repository, operation: GitOperation) -> Result<Vec<Stri
 /// otherwise a merge commit. Conflicts are an error that leaves the merge in progress.
 fn merge_into_head(repo: &Repository, reference: &BranchName, env: &Env) -> Result<()> {
     let head = head_commit(repo)?;
-    let target = resolve_commit(repo, reference.as_str())?;
+    let target = resolve_branch(repo, reference.as_str())?;
     if repo
         .graph_descendant_of(head.id(), target.id())
         .map_err(|error| git_error(GitOperation::Merge, error))?
@@ -1249,7 +1280,7 @@ fn merge_into_head(repo: &Repository, reference: &BranchName, env: &Env) -> Resu
         .graph_descendant_of(target.id(), head.id())
         .map_err(|error| git_error(GitOperation::Merge, error))?
     {
-        return fast_forward(repo, reference.as_str());
+        return fast_forward_to(repo, &target, reference.as_str());
     }
     let annotated = repo
         .find_annotated_commit(target.id())
@@ -1295,8 +1326,13 @@ fn merge_into_head(repo: &Repository, reference: &BranchName, env: &Env) -> Resu
 
 /// Fast-forward the current branch to `reference`.
 fn fast_forward(repo: &Repository, reference: &str) -> Result<()> {
+    let target = resolve_branch(repo, reference)?;
+    fast_forward_to(repo, &target, reference)
+}
+
+/// Fast-forward the current branch to `target`; `label` names it in an error.
+fn fast_forward_to(repo: &Repository, target: &git2::Commit<'_>, reference: &str) -> Result<()> {
     let head = head_commit(repo)?;
-    let target = resolve_commit(repo, reference)?;
     if target.id() == head.id() {
         return Ok(());
     }
@@ -1335,6 +1371,29 @@ fn expected_old(old: &CommitId) -> Result<Option<Oid>> {
     Oid::from_str(old.as_str())
         .map(Some)
         .map_err(|error| git_error(GitOperation::UpdateRef, error))
+}
+
+/// Resolve a branch name to a commit: the local branch `refs/heads/<name>`, else the
+/// remote-tracking branch `refs/remotes/<name>`.
+///
+/// Never Git's general DWIM lookup, which also consults `<name>`, `refs/<name>` and
+/// `refs/tags/<name>` first, so a tag or a stray ref spelled like the branch cannot stand in for it.
+fn resolve_branch<'repo>(repo: &'repo Repository, name: &str) -> Result<git2::Commit<'repo>> {
+    for qualified in [format!("refs/heads/{name}"), format!("refs/remotes/{name}")] {
+        match repo.find_reference(&qualified) {
+            Ok(reference) => {
+                return reference
+                    .peel_to_commit()
+                    .map_err(|error| git_error(GitOperation::RevParse, error));
+            }
+            Err(error) if error.code() == ErrorCode::NotFound => {}
+            Err(error) => return Err(git_error(GitOperation::RevParse, error)),
+        }
+    }
+    Err(Error::git(
+        GitOperation::RevParse,
+        format!("`{name}` is neither a local nor a remote-tracking branch"),
+    ))
 }
 
 /// Resolve one revision to a commit.

@@ -113,6 +113,11 @@ pub async fn gc(spec: &RepoSpec, policy: &GcPolicy, protect: &[WorktreePath]) ->
             continue;
         };
         let path = entry.path;
+        // The integration checkout is never a candidate, even when the worktree root contains it
+        // and it sits on a prefixed branch.
+        if canonical_or_self(path.as_path()).await == root {
+            continue;
+        }
         if !under_root(&root, &worktree_root, path.as_path()) {
             continue;
         }
@@ -138,9 +143,11 @@ pub async fn gc(spec: &RepoSpec, policy: &GcPolicy, protect: &[WorktreePath]) ->
         }
         let worktree_git = Git::new(RepoRoot::new(path.as_path())?).with_env(spec.env.clone());
         let merged = git
+            // Fully qualified: a tag or stray ref spelled like either branch must not decide
+            // whether unmerged work is deleted.
             .is_ancestor(
-                &Revision::new(branch.as_str())?,
-                &Revision::new(base_branch)?,
+                &Revision::new(format!("refs/heads/{}", branch.as_str()))?,
+                &Revision::new(format!("refs/heads/{base_branch}"))?,
             )
             .await?;
         if policy.force {

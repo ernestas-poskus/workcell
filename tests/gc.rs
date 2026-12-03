@@ -383,3 +383,46 @@ async fn an_absolute_worktree_root_behind_a_symlink_is_collected() {
         "the merged worktree is found: {report:?}"
     );
 }
+
+#[tokio::test]
+async fn a_tag_spelled_like_the_base_cannot_make_an_unmerged_branch_look_merged() {
+    let (_dir, root) = repo();
+    let spec = spec(&root);
+    let unmerged = root.join(".worktrees/unmerged");
+    add_worktree(&root, "agent/unmerged", &unmerged, true);
+    // A tag `main` at the unmerged work: Git's DWIM lookup of `main` prefers `refs/tags/main`
+    // over `refs/heads/main`.
+    let tip = support::rev_parse(&unmerged, "HEAD");
+    support::create_ref(&root, "refs/tags/main", &tip);
+
+    let report = gc(&spec, &GcPolicy::default(), &[]).await.expect("gc");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(skipped(&report, &unmerged), "{report:?}");
+    assert!(unmerged.exists());
+    assert!(support::show_ref_exists(&root, "refs/heads/agent/unmerged"));
+}
+
+#[tokio::test]
+async fn gc_never_collects_the_integration_checkout() {
+    let (dir, root) = repo();
+    // The worktree root contains the integration checkout, which sits on a prefixed branch.
+    support::checkout_new(&root, "agent/integration");
+    let mut spec = spec(&root);
+    spec.worktree_root = WorktreeRoot::new(dir.path()).expect("absolute root");
+    let report = gc(
+        &spec,
+        &GcPolicy {
+            force: true,
+            ..GcPolicy::default()
+        },
+        &[],
+    )
+    .await
+    .expect("gc");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(root.join("README.md").is_file());
+    assert!(support::show_ref_exists(
+        &root,
+        "refs/heads/agent/integration"
+    ));
+}

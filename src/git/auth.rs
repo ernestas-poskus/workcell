@@ -156,15 +156,19 @@ fn https(
     let parsed = Url::parse(url).ok()?;
     let mut user = username.map(str::to_owned);
     let mut password = None;
+    // The URL keeps userinfo percent-encoded; the server and a helper expect the decoded text.
     if !parsed.username().is_empty() && parsed.password().is_some() {
-        user = Some(parsed.username().to_owned());
-        password = parsed.password().map(str::to_owned);
+        user = Some(percent_decode(parsed.username())?);
+        password = Some(percent_decode(parsed.password().unwrap_or_default())?);
     }
     if let (Some(user), Some(password)) = (user.clone(), password) {
         return Some((user, password));
     }
-    let request = helper_request(&parsed, user.as_deref())?;
     let config = Config::open_default().ok()?;
+    // As Git: an HTTP(S) helper is keyed by host unless `credential.useHttpPath` asks for the path.
+    let use_path = !matches!(parsed.scheme(), "http" | "https")
+        || config.get_bool("credential.usehttppath").unwrap_or(false);
+    let request = helper_request(&parsed, user.as_deref(), use_path)?;
     for helper in helper_entries(&config, url) {
         if let Some((helper_user, helper_password)) = run_helper(env, root, &helper, &request) {
             return Some((helper_user, helper_password));
@@ -173,16 +177,35 @@ fn https(
     None
 }
 
+/// Decode `%XX` escapes; `None` for a malformed escape or a result that is not UTF-8.
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes.get(index + 1..index + 3)?;
+            let hex = std::str::from_utf8(hex).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// The credential-helper request for one URL.
-fn helper_request(parsed: &Url, username: Option<&str>) -> Option<String> {
+fn helper_request(parsed: &Url, username: Option<&str>, use_path: bool) -> Option<String> {
     let mut host = parsed.host_str()?.to_owned();
     if let Some(port) = parsed.port() {
         host = format!("{host}:{port}");
     }
     let mut request = format!("protocol={}\nhost={}\n", parsed.scheme(), host);
-    // git sends `path` only when `credential.useHttpPath` is true (or the URL-scoped helper asks
-    // for it); the default keeps the helper keyed by host, which is what keychain helpers expect.
-    if use_http_path(parsed) {
+    // git sends `path` for HTTP(S) only when `credential.useHttpPath` is true; the default keeps
+    // the helper keyed by host, which is what keychain helpers expect.
+    if use_path {
         let path = parsed.path().trim_start_matches('/');
         if !path.is_empty() {
             request.push_str(&format!("path={path}\n"));
@@ -201,15 +224,6 @@ fn helper_request(parsed: &Url, username: Option<&str>) -> Option<String> {
     }
     request.push('\n');
     Some(request)
-}
-
-/// Whether the operator configured `credential.useHttpPath`.
-fn use_http_path(parsed: &Url) -> bool {
-    Config::open_default()
-        .ok()
-        .and_then(|config| config.get_bool("credential.usehttppath").ok())
-        .unwrap_or(false)
-        || parsed.path().len() > 1
 }
 
 /// Every helper that applies to `url`, most specific first, from global levels only.
@@ -626,9 +640,9 @@ mod tests {
     #[test]
     fn a_request_field_with_a_newline_is_refused() {
         let parsed = Url::parse("https://example.com/repo.git").expect("url");
-        assert!(helper_request(&parsed, Some("user\nhost=attacker.test")).is_none());
-        assert!(helper_request(&parsed, Some("user\0")).is_none());
-        let request = helper_request(&parsed, Some("user")).expect("request");
+        assert!(helper_request(&parsed, Some("user\nhost=attacker.test"), false).is_none());
+        assert!(helper_request(&parsed, Some("user\0"), false).is_none());
+        let request = helper_request(&parsed, Some("user"), false).expect("request");
         assert!(
             request.starts_with("protocol=https\nhost=example.com\n"),
             "{request}"
@@ -723,6 +737,37 @@ mod tests {
             started.elapsed() < HELPER_TIMEOUT + Duration::from_secs(5),
             "the helper wait is bounded: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn url_userinfo_is_percent_decoded() {
+        let env = BTreeMap::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            https(
+                &env,
+                dir.path(),
+                "https://us%65r:p%40ss%3Aw0rd@example.com/r.git",
+                None
+            ),
+            Some(("user".to_owned(), "p@ss:w0rd".to_owned()))
+        );
+        assert_eq!(percent_decode("a%2"), None);
+        assert_eq!(percent_decode("a%zz"), None);
+        assert_eq!(percent_decode("%ff"), None);
+        assert_eq!(percent_decode("plain"), Some("plain".to_owned()));
+    }
+
+    #[test]
+    fn the_path_is_sent_only_when_asked_for() {
+        let parsed = Url::parse("https://example.com/acme/repo.git").expect("url");
+        let host_only = helper_request(&parsed, None, false).expect("request");
+        assert_eq!(host_only, "protocol=https\nhost=example.com\n\n");
+        let with_path = helper_request(&parsed, None, true).expect("request");
+        assert_eq!(
+            with_path,
+            "protocol=https\nhost=example.com\npath=acme/repo.git\n\n"
         );
     }
 }

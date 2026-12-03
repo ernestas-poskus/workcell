@@ -574,3 +574,26 @@ async fn worktrees_with_the_same_directory_name_under_different_roots_coexist() 
         "each worktree has its own admin directory"
     );
 }
+
+#[tokio::test]
+async fn a_local_branch_named_like_the_remote_base_cannot_shadow_it() {
+    let (_dir, root, _remote) = repo();
+    let spec = spec(&root);
+    let real_remote = support::rev_parse(&root, "refs/remotes/origin/main");
+    // A local branch spelled `origin/main`, one commit ahead of the base: a fast-forward Git's
+    // DWIM lookup of `origin/main` would prefer over `refs/remotes/origin/main`.
+    support::checkout_new(&root, "origin/main");
+    let planted = support::commit(&root, "planted.txt", "planted\n").to_string();
+    support::checkout(&root, "main");
+    assert_ne!(planted, real_remote);
+
+    assert_eq!(
+        spec.remote_base().await.expect("remote base").as_str(),
+        real_remote
+    );
+    let tree = spec.prepare("shadow").await.expect("prepare");
+    assert_eq!(tree.base_sha.as_str(), real_remote);
+    assert_eq!(support::rev_parse(&root, "HEAD"), real_remote);
+    assert!(!root.join("planted.txt").exists());
+    assert!(!tree.path.as_path().join("planted.txt").exists());
+}

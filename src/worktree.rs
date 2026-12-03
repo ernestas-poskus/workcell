@@ -313,7 +313,7 @@ impl RepoSpec {
             return Ok(local_sha);
         }
         let remote_base = format!("{}/{base_branch}", self.remote.as_str());
-        let remote_sha = git.rev_parse(&Revision::new(&remote_base)?).await?;
+        let remote_sha = git.rev_parse(&self.remote_base_ref()?).await?;
         // A local integration queue can advance the base branch beyond the remote; a worktree must
         // start from the newest local integration point, not a stale remote ref.
         let remote_rev = Revision::new(remote_sha.as_str())?;
@@ -323,7 +323,7 @@ impl RepoSpec {
         } else if git.is_ancestor(&local_rev, &remote_rev).await? {
             // Fast-forwarding is a hard reset of the integration checkout: never over changes.
             if options.advance_root && git.status().await?.is_empty() {
-                self.fast_forward_root(git, &remote_base, base_branch)
+                self.fast_forward_root(git, &remote_sha, base_branch)
                     .await?;
             }
             Ok(remote_sha)
@@ -428,12 +428,7 @@ impl RepoSpec {
     pub async fn remote_base(&self) -> Result<CommitId> {
         let git = self.git();
         git.fetch(&self.remote).await?;
-        let revision = Revision::new(format!(
-            "{}/{}",
-            self.remote.as_str(),
-            self.base_branch.as_str()
-        ))?;
-        git.rev_parse(&revision).await
+        git.rev_parse(&self.remote_base_ref()?).await
     }
 
     /// The current local integration base commit.
@@ -462,6 +457,18 @@ impl RepoSpec {
         }
     }
 
+    /// The fully qualified remote-tracking base, `refs/remotes/<remote>/<base>`.
+    ///
+    /// Never the short `<remote>/<base>`: Git resolves that to `refs/heads/<remote>/<base>` first,
+    /// so a local branch with that spelling would silently stand in for the remote base.
+    fn remote_base_ref(&self) -> Result<Revision> {
+        Revision::new(format!(
+            "refs/remotes/{}/{}",
+            self.remote.as_str(),
+            self.base_branch.as_str()
+        ))
+    }
+
     /// A Git runner confined to the integration checkout.
     fn git(&self) -> Git {
         Git::new(self.root.clone()).with_env(self.env.clone())
@@ -471,7 +478,7 @@ impl RepoSpec {
     async fn fast_forward_root(
         &self,
         git: &Git,
-        remote_base: &str,
+        remote_sha: &CommitId,
         base_branch: &str,
     ) -> Result<()> {
         let current = git
@@ -495,7 +502,8 @@ impl RepoSpec {
                 format!("the integration checkout is on `{current}`, not `{base_branch}`"),
             ));
         }
-        git.merge_ff_only(&BranchName::new(remote_base)?).await
+        // The commit already resolved and checked, never the name again.
+        git.merge_ff_only_to(remote_sha).await
     }
 
     /// The new worktree's Git directory and the repository's common Git directory, from one
