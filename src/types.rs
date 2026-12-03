@@ -107,8 +107,20 @@ impl RelativePath {
                 detail: format!("path is absolute: {}", path.display()),
             });
         }
+        if path.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err(Error::Path {
+                detail: format!("relative path contains NUL: {}", path.display()),
+            });
+        }
+        // `Path::components` normalises an interior `.` away, so the raw segments are checked too:
+        // the value is displayed and stored exactly as spelled.
+        let dot_segment = path
+            .as_os_str()
+            .as_encoded_bytes()
+            .split(|byte| *byte == b'/')
+            .any(|segment| segment == b"." || segment == b"..");
         for component in path.components() {
-            if !matches!(component, Component::Normal(_)) {
+            if dot_segment || !matches!(component, Component::Normal(_)) {
                 return Err(Error::Path {
                     detail: format!("unsafe relative path: {}", path.display()),
                 });
@@ -1003,5 +1015,168 @@ impl From<&'static str> for GitOperation {
 impl fmt::Display for GitOperation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_path_is_plain_components_only() {
+        for good in ["AGENTS.md", "docs/rules.md", "a/b/c", "dir/"] {
+            assert!(RelativePath::new(good).is_ok(), "{good}");
+        }
+        for bad in ["", "/etc/passwd", "../x", "a/../b", "./a", "a/./b", "a\0b"] {
+            assert!(RelativePath::new(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(RelativePath::new("a/b").expect("path").to_string(), "a/b");
+    }
+
+    #[test]
+    fn worktree_and_absolute_paths_must_be_absolute() {
+        assert!(AbsolutePath::new("/tmp").is_ok());
+        assert!(AbsolutePath::new("tmp").is_err());
+        assert!(AbsolutePath::new("").is_err());
+        assert!(WorktreePath::new("/w/tree").is_ok());
+        assert!(WorktreePath::new("w/tree").is_err());
+        assert!(WorktreePath::new("/w/../etc").is_err());
+        assert!(LogPath::new("relative.log").is_err());
+        assert!(GitDirectory::new("relative").is_err());
+        assert!(GitCommonDirectory::new("relative").is_err());
+    }
+
+    #[test]
+    fn a_worktree_root_may_be_relative_but_never_climbs() {
+        assert!(WorktreeRoot::new(".worktrees").is_ok());
+        assert!(WorktreeRoot::new("/abs/root").is_ok());
+        assert!(WorktreeRoot::new("").is_err());
+        assert!(WorktreeRoot::new("../outside").is_err());
+        assert!(WorktreeRoot::new("a/../../b").is_err());
+        assert!(RepoRoot::new("").is_err());
+        assert!(RepoRoot::new("checkout").is_ok());
+    }
+
+    #[test]
+    fn a_branch_name_is_a_valid_ref_that_cannot_read_as_an_option() {
+        for good in ["main", "feature/x", "work/slug/head", "v1.2"] {
+            assert!(BranchName::new(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "", "-delete", "a..b", "a b", "a~1", "a^", "a:b", "a?", "a*", "a[", "a\\b", "/a", "a/",
+            "a.lock", "a\nb", "@{1}",
+        ] {
+            assert!(BranchName::new(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_branch_prefix_drops_trailing_slashes_and_refuses_traversal() {
+        assert_eq!(
+            BranchPrefix::new("work//").expect("prefix").as_str(),
+            "work"
+        );
+        for bad in ["", "/", "a..b", "-x", "a\tb"] {
+            assert!(BranchPrefix::new(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn remote_and_reference_names_are_validated() {
+        assert!(RemoteName::new("origin").is_ok());
+        for bad in ["", "a/b", "a b", "a\nb"] {
+            assert!(RemoteName::new(bad).is_err(), "{bad:?}");
+        }
+        assert!(ReferenceName::new("HEAD").is_ok());
+        assert!(ReferenceName::new("refs/heads/main").is_ok());
+        for bad in ["", "refs/heads/a..b", "refs/heads/a b", "refs/heads/"] {
+            assert!(ReferenceName::new(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_revision_is_opaque_but_bounded_and_free_of_control_characters() {
+        assert!(Revision::new("HEAD~2^{tree}").is_ok());
+        assert!(Revision::new("").is_err());
+        assert!(Revision::new("main\n").is_err());
+        assert!(Revision::new("x".repeat(1024)).is_ok());
+        assert!(Revision::new("x".repeat(1025)).is_err());
+    }
+
+    #[test]
+    fn object_ids_and_digests_are_hex_and_normalised_to_lowercase() {
+        let upper = "A".repeat(40);
+        assert_eq!(CommitId::new(&upper).expect("id").as_str(), "a".repeat(40));
+        assert!(CommitId::new("a".repeat(64)).is_ok());
+        for bad in [
+            "a".repeat(39),
+            "a".repeat(41),
+            "g".repeat(40),
+            String::new(),
+        ] {
+            assert!(CommitId::new(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            Digest::new("F".repeat(64)).expect("digest").as_str(),
+            "f".repeat(64)
+        );
+        assert!(Digest::new("f".repeat(40)).is_err());
+        assert!(Digest::new("z".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn a_worktree_name_is_one_component() {
+        assert!(WorktreeName::new("task-1").is_ok());
+        for bad in ["", ".", "..", "a/b", "a\0"] {
+            assert!(WorktreeName::new(bad).is_err(), "{bad:?}");
+        }
+        assert!(CheckId::new("lint").is_ok());
+        assert!(CheckId::new("").is_err());
+    }
+
+    #[test]
+    fn arguments_and_environment_refuse_nul() {
+        assert!(Arg::new("a b {x}").is_ok());
+        assert!(Arg::new("a\0b").is_err());
+        assert!(Argv::new(["ok", "bad\0"]).is_err());
+        let argv = Argv::new(["prog", "--flag"]).expect("argv");
+        assert_eq!(argv.len(), 2);
+        assert!(!argv.is_empty());
+        assert_eq!(argv.to_strings(), vec!["prog", "--flag"]);
+        assert!(Argv::default().is_empty());
+
+        assert!(EnvName::new("PATH").is_ok());
+        for bad in ["", "A=B", "A\0"] {
+            assert!(EnvName::new(bad).is_err(), "{bad:?}");
+        }
+        assert!(EnvValue::new("x=y z").is_ok());
+        assert!(EnvValue::new("x\0").is_err());
+        assert!(Env::new([("A", "1"), ("B=", "2")]).is_err());
+    }
+
+    #[test]
+    fn converting_a_raw_map_drops_invalid_entries_instead_of_failing() {
+        let raw = BTreeMap::from([
+            ("GOOD".to_owned(), "1".to_owned()),
+            ("BAD=NAME".to_owned(), "2".to_owned()),
+            ("NUL".to_owned(), "a\0b".to_owned()),
+        ]);
+        let env = Env::from(raw);
+        assert_eq!(env.len(), 1);
+        assert_eq!(env.get("GOOD").map(EnvValue::as_str), Some("1"));
+        assert!(env.get("NUL").is_none());
+        assert_eq!(
+            env.to_strings(),
+            BTreeMap::from([("GOOD".to_owned(), "1".to_owned())])
+        );
+    }
+
+    #[test]
+    fn duration_millis_saturates() {
+        assert_eq!(
+            DurationMillis::from_duration(Duration::from_millis(1500)).get(),
+            1500
+        );
+        assert_eq!(DurationMillis::from_duration(Duration::MAX).get(), u64::MAX);
     }
 }

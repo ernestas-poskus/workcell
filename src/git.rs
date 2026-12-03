@@ -454,10 +454,10 @@ impl Git {
                     true
                 }
             });
-            let credential_env = env.to_strings();
-            let credential_root = root.as_path().to_path_buf();
+            let mut negotiation =
+                auth::Negotiation::new(env.to_strings(), root.as_path().to_path_buf(), deadline);
             callbacks.credentials(move |url, username, allowed| {
-                auth::credentials(&credential_env, &credential_root, url, username, allowed)
+                negotiation.next(url, username, allowed)
             });
             let mut options = FetchOptions::new();
             options.remote_callbacks(callbacks).prune(FetchPrune::On);
@@ -642,6 +642,16 @@ impl Git {
     }
 
     /// Remove the worktree at `path`, force-removing a dirty one.
+    ///
+    /// A path Git no longer lists is removed only when it is still recognisably a leftover linked
+    /// worktree of this repository (its `.git` file points into this repository's
+    /// `worktrees/` directory) or an empty directory; anything else is refused, so a wrong path
+    /// cannot delete the integration checkout or an unrelated directory. A missing path is not an
+    /// error.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Path`] when `path` exists but is not a worktree of this repository.
     pub async fn worktree_remove(&self, path: &WorktreePath) -> Result<()> {
         let root = self.root.clone();
         let path = path.clone();
@@ -662,11 +672,7 @@ impl Git {
                     return Ok(());
                 }
             }
-            if path.as_path().exists() {
-                std::fs::remove_dir_all(path.as_path())
-                    .map_err(|error| Error::io(&path.as_path().display().to_string(), error))?;
-            }
-            Ok(())
+            remove_leftover_worktree(&repo, path.as_path())
         })
         .await
     }
@@ -988,12 +994,7 @@ impl Git {
         let root = self.root.clone();
         self.run(GitOperation::WorktreeConfigDigest, move || {
             let repo = open(root.as_path())?;
-            let path = repo.path().join("config.worktree");
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(Error::io(&path.display().to_string(), error)),
-            };
+            let bytes = read_bounded_config(&repo.path().join("config.worktree"))?;
             sha256_digest(&bytes)
         })
         .await
@@ -1010,8 +1011,13 @@ impl Git {
             let repo = open(root.as_path())?;
             let mut files = vec![repo.commondir().join("config")];
             let worktree_config = repo.path().join("config.worktree");
-            if worktree_config.is_file() {
+            if worktree_config.exists() {
                 files.push(worktree_config);
+            }
+            // libgit2 parses a file whole before the entry cap below applies, so a file the agent
+            // can write is first checked to be a bounded regular file (not `/dev/zero`).
+            for file in &files {
+                read_bounded_config(file)?;
             }
             let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             let mut total = 0usize;
@@ -1114,6 +1120,102 @@ fn worktree_admin_name(repo: &Repository, basename: &str, path: &Path) -> String
         .map(|byte| format!("{byte:02x}"))
         .collect();
     format!("{basename}-{suffix}")
+}
+
+/// Remove a directory Git no longer lists as a worktree, but only when it is safe to.
+fn remove_leftover_worktree(repo: &Repository, path: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(Error::io(&path.display().to_string(), error)),
+    };
+    let refuse = |why: &str| Error::Path {
+        detail: format!("refusing to remove `{}`: {why}", path.display()),
+    };
+    if !metadata.is_dir() {
+        return Err(refuse("it is not a directory"));
+    }
+    let target = canonical(path);
+    let common = canonical(repo.commondir());
+    if repo
+        .workdir()
+        .is_some_and(|workdir| canonical(workdir).starts_with(&target))
+        || common.starts_with(&target)
+        || target.starts_with(&common)
+    {
+        return Err(refuse("it is this repository's checkout or Git directory"));
+    }
+    let empty = std::fs::read_dir(path)
+        .map_err(|error| Error::io(&path.display().to_string(), error))?
+        .next()
+        .is_none();
+    if !empty && !points_into(&path.join(".git"), &common) {
+        return Err(refuse("it is not a worktree of this repository"));
+    }
+    std::fs::remove_dir_all(path).map_err(|error| Error::io(&path.display().to_string(), error))
+}
+
+/// Whether `dot_git` is a `gitdir:` file naming `<common>/worktrees/<name>`.
+///
+/// The administrative directory itself may already be pruned, so the comparison is made on the
+/// common directory, which always exists.
+fn points_into(dot_git: &Path, common: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(dot_git) else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() > 4096 {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(dot_git) else {
+        return false;
+    };
+    let Some(gitdir) = text.trim_end().strip_prefix("gitdir:") else {
+        return false;
+    };
+    let gitdir = Path::new(gitdir.trim());
+    let gitdir = match dot_git.parent() {
+        Some(parent) if gitdir.is_relative() => parent.join(gitdir),
+        _ => gitdir.to_path_buf(),
+    };
+    let Some(admin) = gitdir.parent() else {
+        return false;
+    };
+    admin.file_name() == Some(std::ffi::OsStr::new("worktrees"))
+        && admin
+            .parent()
+            .is_some_and(|parent| canonical(parent) == common)
+}
+
+/// Read a repository configuration file the agent can write, refusing anything but a bounded
+/// regular file; a missing file reads as empty.
+fn read_bounded_config(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(Error::io(&path.display().to_string(), error)),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| Error::io(&path.display().to_string(), error))?;
+    if !metadata.is_file() {
+        return Err(Error::Path {
+            detail: format!("`{}` is not a regular file", path.display()),
+        });
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| Error::io(&path.display().to_string(), error))?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(Error::Path {
+            detail: format!(
+                "`{}` is larger than {MAX_CONFIG_BYTES} bytes",
+                path.display()
+            ),
+        });
+    }
+    Ok(bytes)
 }
 
 /// The names of every linked worktree.

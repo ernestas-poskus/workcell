@@ -70,23 +70,55 @@ pub struct ProcessSpec {
 ///
 /// As [`run`]: a missing binary, an unusable log target, or a process that cannot be spawned.
 pub async fn capture(argv: Argv, cwd: AbsolutePath, env: Env, timeout: Timeout) -> Result<Outcome> {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let log_path = std::env::temp_dir().join(format!(
-        "workcell-capture-{}-{unique}.log",
-        std::process::id()
-    ));
+    let log_path = create_private_log().await?;
     let spec = ProcessSpec {
         argv,
         cwd,
         env,
         log_path: LogPath::new(log_path.clone())?,
     };
-    let mut outcome = run(spec, timeout).await?;
+    let result = run(spec, timeout).await;
+    // Removed on every path, a failed spawn included: the file can hold the child's output.
     let _ = tokio::fs::remove_file(&log_path).await;
+    let mut outcome = result?;
     outcome.log_path = None;
     Ok(outcome)
+}
+
+/// Create a fresh, owner-only file in the platform temp directory for a throwaway log.
+///
+/// The temp directory is shared, so the file is created exclusively (`O_EXCL` never follows a
+/// planted symlink) under an unpredictable name, and readable by its owner alone.
+async fn create_private_log() -> Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let directory = std::env::temp_dir();
+    let mut last_error = None;
+    for _ in 0..16 {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(
+            "workcell-capture-{}-{unique}-{sequence}.log",
+            std::process::id()
+        ));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&path).await {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(Error::io(&path.display().to_string(), error)),
+        }
+    }
+    Err(Error::io(
+        &directory.display().to_string(),
+        last_error.unwrap_or_else(|| std::io::Error::other("no unique capture log name")),
+    ))
 }
 
 /// How one child ended.
@@ -245,9 +277,13 @@ async fn run_with_stall_on(
     }
     // Append, never truncate: a run's log path is unique per attempt, but a review reuses one
     // audit log across invocations (the operator's record must not lose the previous verdict).
-    let log = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    // Owner-only: a run's output routinely carries paths, prompts, and tokens the agent printed.
+    // The mode applies when the file is created; an existing log keeps the mode it has.
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let log = options
         .open(spec.log_path.as_path())
         .await
         .map_err(|error| Error::io(&spec.log_path.as_path().display().to_string(), error))?;
@@ -503,19 +539,16 @@ async fn terminate(child: &mut Child, program: &str, group: Option<u32>) {
     };
     if exited {
         // A surviving group needs the remainder of the grace period.
-        if let Some(pid) = pid {
-            let group = format!("-{pid}");
-            let alive = Command::new("/bin/kill")
-                .args(["-0", "--", &group])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await
-                .is_ok_and(|status| status.success());
-            if !alive {
-                return;
-            }
+        let Some(pid) = pid else {
+            return;
+        };
+        if !group_alive(pid).await {
+            return;
         }
         grace.await;
+        if !group_alive(pid).await {
+            return;
+        }
     }
     if let Some(pid) = pid {
         let group = format!("-{pid}");
@@ -898,6 +931,82 @@ mod capture_tests {
         .expect("capture");
         assert!(outcome.timed_out, "{outcome:?}");
         assert_eq!(outcome.exit_code, None);
+    }
+}
+
+#[cfg(test)]
+mod log_file_tests {
+    use super::*;
+
+    fn capture_logs() -> std::collections::BTreeSet<std::path::PathBuf> {
+        let prefix = format!("workcell-capture-{}-", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .expect("temp dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn capture_removes_its_log_when_the_program_cannot_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = capture_logs();
+        let error = capture(
+            Argv::new([dir.path().join("missing-program").display().to_string()]).expect("argv"),
+            AbsolutePath::new(dir.path()).expect("cwd"),
+            Env::empty(),
+            Timeout::new(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("a missing program cannot start");
+        assert!(matches!(error, Error::Process { .. }), "{error}");
+        let leaked: Vec<_> = capture_logs().difference(&before).cloned().collect();
+        assert!(leaked.is_empty(), "capture leaked {leaked:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_capture_log_is_private_and_never_reuses_a_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let first = create_private_log().await.expect("log");
+        let second = create_private_log().await.expect("log");
+        assert_ne!(first, second);
+        let mode = std::fs::metadata(&first)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        std::fs::remove_file(first).expect("remove");
+        std::fs::remove_file(second).expect("remove");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_run_log_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("logs/run.log");
+        let outcome = run(
+            ProcessSpec {
+                argv: Argv::new(["/bin/sh", "-c", "echo secret"]).expect("argv"),
+                cwd: AbsolutePath::new(dir.path()).expect("cwd"),
+                env: Env::empty(),
+                log_path: LogPath::new(log.clone()).expect("log path"),
+            },
+            Timeout::new(Duration::from_secs(10)),
+        )
+        .await
+        .expect("run");
+        assert!(outcome.succeeded(), "{outcome:?}");
+        let mode = std::fs::metadata(&log)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 }
 

@@ -62,13 +62,33 @@ impl ArgvTemplate {
 ///
 /// A placeholder is matched literally on the string `{name}` (braces included), so a lone brace in
 /// a value is ordinary text. Unknown placeholders are left in place.
+///
+/// Substitution is one left-to-right pass over the template: a substituted value is never scanned
+/// again, so a value that itself spells `{other}` (a branch name, a title, a path a repository
+/// chose) stays literal instead of pulling another placeholder's value into this argument.
 #[must_use]
 pub fn render_argument(argument: &str, values: &BTreeMap<&str, &str>) -> String {
-    let mut rendered = argument.to_owned();
-    for (name, value) in values {
-        let placeholder = format!("{{{name}}}");
-        rendered = rendered.replace(&placeholder, value);
+    let mut rendered = String::with_capacity(argument.len());
+    let mut rest = argument;
+    while let Some(open) = rest.find('{') {
+        rendered.push_str(&rest[..open]);
+        let candidate = &rest[open + 1..];
+        let substituted = candidate.find('}').and_then(|close| {
+            let name = &candidate[..close];
+            values.get(name).map(|value| (*value, close))
+        });
+        match substituted {
+            Some((value, close)) => {
+                rendered.push_str(value);
+                rest = &candidate[close + 1..];
+            }
+            None => {
+                rendered.push('{');
+                rest = candidate;
+            }
+        }
     }
+    rendered.push_str(rest);
     rendered
 }
 
@@ -236,5 +256,24 @@ mod tests {
             "the allowed variable keeps its value"
         );
         assert!(!scrubbed.get("GH_TOKEN").is_some_and(|_| true));
+    }
+
+    #[test]
+    fn a_substituted_value_is_never_scanned_again() {
+        let values = BTreeMap::from([("prompt", "{secret}"), ("secret", "hunter2")]);
+        assert_eq!(render_argument("--p={prompt}", &values), "--p={secret}");
+        let values = BTreeMap::from([("a", "{b}"), ("b", "{a}")]);
+        assert_eq!(render_argument("{a}{b}", &values), "{b}{a}");
+    }
+
+    #[test]
+    fn placeholders_render_beside_stray_braces() {
+        let values = BTreeMap::from([("path", "/tmp/a b"), ("n", "3")]);
+        assert_eq!(render_argument("{{path}}", &values), "{/tmp/a b}");
+        assert_eq!(render_argument("{unknown}-{n}", &values), "{unknown}-3");
+        assert_eq!(render_argument("{n", &values), "{n");
+        assert_eq!(render_argument("}{n}{", &values), "}3{");
+        assert_eq!(render_argument("{}", &values), "{}");
+        assert_eq!(render_argument("{n}{n}", &values), "33");
     }
 }

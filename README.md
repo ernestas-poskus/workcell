@@ -22,7 +22,8 @@ remain conservative.
 
 ## Runtime requirements
 
-A Tokio runtime and `git` on `PATH`.
+A Tokio runtime. Git itself is not required: every Git operation runs in-process through a vendored
+libgit2.
 
 ## License
 

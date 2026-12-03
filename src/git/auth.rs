@@ -12,7 +12,7 @@
 //! environment the caller supplied to [`super::Git`], never the parent process environment.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -21,64 +21,129 @@ use git2::{Config, ConfigLevel, Cred, CredentialType};
 use url::Url;
 
 /// How long one credential helper may take.
+#[cfg(not(test))]
 const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one credential helper may take (shortened so the timeout tests stay fast).
+#[cfg(test)]
+const HELPER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The most helper output that is read.
 const HELPER_OUTPUT_LIMIT: usize = 64 * 1024;
 
-/// The credentials libgit2 may offer for one fetch attempt.
-pub(super) fn credentials(
-    env: &BTreeMap<String, String>,
-    root: &Path,
-    url: &str,
-    username: Option<&str>,
-    allowed: CredentialType,
-) -> std::result::Result<Cred, git2::Error> {
-    if allowed.contains(CredentialType::SSH_KEY) {
-        return ssh(env, username);
-    }
-    if allowed.contains(CredentialType::USER_PASS_PLAINTEXT)
-        && let Some((user, password)) = https(env, root, url, username)
-    {
-        return Cred::userpass_plaintext(&user, &password);
-    }
-    if allowed.contains(CredentialType::DEFAULT) {
-        return Cred::default();
-    }
-    if allowed.contains(CredentialType::USERNAME) {
-        return Cred::username(username.unwrap_or("git"));
-    }
-    Err(git2::Error::from_str(
-        "the remote offered no credential type this fetch can answer",
-    ))
+/// The most times one fetch may ask for credentials before it gives up.
+///
+/// libgit2 calls the credentials callback again after every rejected credential, so a callback
+/// that keeps offering the same answer (an ssh-agent key the server refuses) loops forever on the
+/// blocking pool. Each source is offered once; this cap is the backstop.
+const MAX_ATTEMPTS: usize = 8;
+
+/// The SSH keys tried, in order, after the agent.
+const DEFAULT_KEYS: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
+
+/// The credential sources one fetch has already offered.
+///
+/// Every source is offered at most once, so a remote that rejects all of them ends the fetch with
+/// an error instead of an endless authentication loop.
+pub(super) struct Negotiation {
+    env: BTreeMap<String, String>,
+    root: PathBuf,
+    deadline: Instant,
+    attempts: usize,
+    ssh_agent_tried: bool,
+    ssh_keys_tried: usize,
+    https_tried: bool,
+    default_tried: bool,
+    username_tried: bool,
 }
 
-/// SSH credentials: the agent first, then an unencrypted default key.
-fn ssh(
-    env: &BTreeMap<String, String>,
-    username: Option<&str>,
-) -> std::result::Result<Cred, git2::Error> {
-    let user = username.unwrap_or("git");
-    if let Ok(credential) = Cred::ssh_key_from_agent(user) {
-        return Ok(credential);
+impl Negotiation {
+    /// A negotiation for one fetch that must finish before `deadline`.
+    pub(super) fn new(env: BTreeMap<String, String>, root: PathBuf, deadline: Instant) -> Self {
+        Self {
+            env,
+            root,
+            deadline,
+            attempts: 0,
+            ssh_agent_tried: false,
+            ssh_keys_tried: 0,
+            https_tried: false,
+            default_tried: false,
+            username_tried: false,
+        }
     }
-    let home = env
-        .get("HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-    if let Some(home) = home {
-        for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-            let key = home.join(".ssh").join(name);
+
+    /// The next credential libgit2 may offer, or an error when every source has been offered.
+    pub(super) fn next(
+        &mut self,
+        url: &str,
+        username: Option<&str>,
+        allowed: CredentialType,
+    ) -> std::result::Result<Cred, git2::Error> {
+        self.attempts += 1;
+        if self.attempts > MAX_ATTEMPTS {
+            return Err(git2::Error::from_str(
+                "authentication failed: every available credential was rejected",
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(git2::Error::from_str(
+                "authentication did not finish before the fetch deadline",
+            ));
+        }
+        if allowed.contains(CredentialType::SSH_KEY)
+            && let Some(credential) = self.ssh(username)
+        {
+            return Ok(credential);
+        }
+        if allowed.contains(CredentialType::USER_PASS_PLAINTEXT) && !self.https_tried {
+            self.https_tried = true;
+            if let Some((user, password)) = https(&self.env, &self.root, url, username) {
+                return Cred::userpass_plaintext(&user, &password);
+            }
+        }
+        if allowed.contains(CredentialType::DEFAULT) && !self.default_tried {
+            self.default_tried = true;
+            return Cred::default();
+        }
+        if allowed.contains(CredentialType::USERNAME) && !self.username_tried {
+            self.username_tried = true;
+            return Cred::username(username.unwrap_or("git"));
+        }
+        if allowed.contains(CredentialType::SSH_KEY) {
+            return Err(git2::Error::from_str(
+                "SSH authentication failed: no ssh-agent key and no unencrypted key in ~/.ssh was accepted; start an agent (ssh-add) or use an HTTPS remote",
+            ));
+        }
+        Err(git2::Error::from_str(
+            "authentication failed: the remote offered no credential type this fetch can answer, or rejected every one",
+        ))
+    }
+
+    /// SSH credentials: the agent first, then each unencrypted default key, each offered once.
+    fn ssh(&mut self, username: Option<&str>) -> Option<Cred> {
+        let user = username.unwrap_or("git");
+        if !self.ssh_agent_tried {
+            self.ssh_agent_tried = true;
+            if let Ok(credential) = Cred::ssh_key_from_agent(user) {
+                return Some(credential);
+            }
+        }
+        let home = self
+            .env
+            .get("HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+        while self.ssh_keys_tried < DEFAULT_KEYS.len() {
+            let key = home.join(".ssh").join(DEFAULT_KEYS[self.ssh_keys_tried]);
+            self.ssh_keys_tried += 1;
             if key.is_file()
                 && let Ok(credential) = Cred::ssh_key(user, None, &key, None)
             {
-                return Ok(credential);
+                return Some(credential);
             }
         }
+        None
     }
-    Err(git2::Error::from_str(
-        "SSH authentication failed: no ssh-agent and no usable unencrypted key in ~/.ssh; start an agent (ssh-add) or use an HTTPS remote",
-    ))
 }
 
 /// HTTPS credentials: URL userinfo, then the global credential-helper chain.
@@ -125,6 +190,14 @@ fn helper_request(parsed: &Url, username: Option<&str>) -> Option<String> {
     }
     if let Some(username) = username {
         request.push_str(&format!("username={username}\n"));
+    }
+    // A field carrying a newline or NUL would let the URL inject its own `host=` line and ask a
+    // helper for another host's credentials (git refuses the same input, CVE-2020-5260).
+    if host.contains(['\n', '\0'])
+        || username.is_some_and(|username| username.contains(['\n', '\0']))
+        || parsed.path().contains(['\n', '\0'])
+    {
+        return None;
     }
     request.push('\n');
     Some(request)
@@ -187,17 +260,84 @@ fn helper_entries(config: &Config, url: &str) -> Vec<String> {
     helpers
 }
 
-/// Whether a `credential.<pattern>.helper` pattern matches the URL.
+/// Whether a `credential.<pattern>.helper` pattern matches the URL, as Git's URL matching does.
+///
+/// The scheme, host, port, and user must match exactly (a `*` host label matches one label), and
+/// the pattern's path must be a whole-segment prefix of the URL's path. A pattern without a scheme
+/// matches any scheme. Text matching would hand a helper scoped to `https://example.com` the
+/// request for `https://example.com.attacker.test`.
 fn url_matches(pattern: &str, url: &str) -> bool {
-    let pattern = pattern.trim_end_matches('/');
-    if pattern.contains("://") {
-        return url.starts_with(pattern);
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    let Some(url_host) = url.host_str() else {
+        return false;
+    };
+    let (scheme, rest) = match pattern.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, pattern),
+    };
+    if scheme.is_some_and(|scheme| !scheme.eq_ignore_ascii_case(url.scheme())) {
+        return false;
     }
-    // A bare host (or host/path) pattern.
-    url.contains(pattern)
+    let (authority, path) = match rest.find('/') {
+        Some(index) => rest.split_at(index),
+        None => (rest, ""),
+    };
+    let (user, host_port) = match authority.rsplit_once('@') {
+        Some((user, host_port)) => (Some(user), host_port),
+        None => (None, authority),
+    };
+    if user.is_some_and(|user| user != url.username()) {
+        return false;
+    }
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        _ => (host_port, None),
+    };
+    if !host_matches(host, url_host) {
+        return false;
+    }
+    if let Some(port) = port {
+        let Ok(port) = port.parse::<u16>() else {
+            return false;
+        };
+        if url.port_or_known_default() != Some(port) {
+            return false;
+        }
+    }
+    let path = path.trim_end_matches('/');
+    if path.is_empty() {
+        return true;
+    }
+    let url_path = url.path().trim_end_matches('/');
+    url_path == path
+        || url_path
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether a pattern host matches a URL host, label by label, with `*` matching one label.
+fn host_matches(pattern: &str, host: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    let pattern_labels: Vec<&str> = pattern.split('.').collect();
+    let host_labels: Vec<&str> = host.split('.').collect();
+    pattern_labels.len() == host_labels.len()
+        && pattern_labels
+            .iter()
+            .zip(&host_labels)
+            .all(|(pattern, host)| *pattern == "*" || pattern.eq_ignore_ascii_case(host))
 }
 
 /// Run one helper with the `get` operation.
+///
+/// The helper runs in its own process group, its output is read on a separate thread and capped
+/// at [`HELPER_OUTPUT_LIMIT`], and the whole group is killed when it outlives [`HELPER_TIMEOUT`],
+/// so neither a slow helper nor one that leaves a child holding its stdout can pin the fetch.
 fn run_helper(
     env: &BTreeMap<String, String>,
     root: &Path,
@@ -212,18 +352,44 @@ fn run_helper(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(request.as_bytes()).ok()?;
-    }
-    if !wait_bounded(&mut child) {
+    let deadline = Instant::now() + HELPER_TIMEOUT;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let read = stdout
+            .take(HELPER_OUTPUT_LIMIT as u64 + 1)
+            .read_to_end(&mut output);
+        let _ = sender.send(read.map(|_| output));
+    });
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(request.as_bytes()).is_ok());
+    let exited = written && wait_until(&mut child, deadline);
+    if !exited {
+        kill_helper(&mut child);
         return None;
     }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() || output.stdout.len() > HELPER_OUTPUT_LIMIT {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let output = match receiver.recv_timeout(remaining) {
+        Ok(Ok(output)) => output,
+        _ => {
+            kill_helper(&mut child);
+            return None;
+        }
+    };
+    let succeeded = child.wait().is_ok_and(|status| status.success());
+    if !succeeded || output.len() > HELPER_OUTPUT_LIMIT {
         return None;
     }
-    parse_helper_output(&output.stdout)
+    parse_helper_output(&output)
 }
 
 /// Build the command for one helper value.
@@ -248,21 +414,30 @@ fn helper_command(helper: &str) -> Option<Command> {
     Some(command)
 }
 
-/// Wait for the helper, killing it after [`HELPER_TIMEOUT`].
-fn wait_bounded(child: &mut Child) -> bool {
-    let deadline = Instant::now() + HELPER_TIMEOUT;
+/// Wait for the helper to exit until `deadline`; `false` when it did not.
+fn wait_until(child: &mut Child, deadline: Instant) -> bool {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return true,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-            Err(_) => return false,
+            Ok(None) | Err(_) => return false,
         }
     }
+}
+
+/// Kill the helper's process group (or the helper alone, off Unix) and reap it.
+fn kill_helper(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Parse a helper's `username=`/`password=` output.
@@ -397,5 +572,157 @@ mod tests {
         );
         assert_eq!(parse_helper_output(b"username=u\n"), None);
         assert_eq!(parse_helper_output(b""), None);
+    }
+
+    #[test]
+    fn a_scoped_helper_does_not_match_a_lookalike_host() {
+        let url = "https://example.com.attacker.test/acme/repo.git";
+        assert!(!url_matches("https://example.com", url));
+        assert!(!url_matches("example.com", url));
+        assert!(!url_matches(
+            "example.com",
+            "https://attacker.test/example.com/repo.git"
+        ));
+        assert!(url_matches(
+            "https://example.com",
+            "https://example.com/acme/repo.git"
+        ));
+        assert!(url_matches(
+            "example.com",
+            "https://EXAMPLE.com/acme/repo.git"
+        ));
+    }
+
+    #[test]
+    fn a_scoped_helper_matches_scheme_port_user_and_whole_path_segments() {
+        let url = "https://alice@example.com/acme/repo.git";
+        assert!(!url_matches("http://example.com", url));
+        assert!(url_matches("https://example.com:443", url));
+        assert!(!url_matches("https://example.com:8443", url));
+        assert!(url_matches("https://alice@example.com", url));
+        assert!(!url_matches("https://bob@example.com", url));
+        assert!(url_matches("https://example.com/acme", url));
+        assert!(url_matches("https://example.com/acme/", url));
+        assert!(!url_matches("https://example.com/ac", url));
+        assert!(!url_matches("https://example.com/other", url));
+    }
+
+    #[test]
+    fn a_wildcard_host_label_matches_exactly_one_label() {
+        assert!(url_matches(
+            "https://*.example.com",
+            "https://git.example.com/x"
+        ));
+        assert!(!url_matches(
+            "https://*.example.com",
+            "https://example.com/x"
+        ));
+        assert!(!url_matches(
+            "https://*.example.com",
+            "https://a.b.example.com/x"
+        ));
+    }
+
+    #[test]
+    fn a_request_field_with_a_newline_is_refused() {
+        let parsed = Url::parse("https://example.com/repo.git").expect("url");
+        assert!(helper_request(&parsed, Some("user\nhost=attacker.test")).is_none());
+        assert!(helper_request(&parsed, Some("user\0")).is_none());
+        let request = helper_request(&parsed, Some("user")).expect("request");
+        assert!(
+            request.starts_with("protocol=https\nhost=example.com\n"),
+            "{request}"
+        );
+        assert!(request.ends_with("username=user\n\n"), "{request}");
+    }
+
+    #[test]
+    fn a_rejected_credential_is_not_offered_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // No agent, no keys, no helpers: every source is offered at most once, then an error.
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_owned(), dir.path().display().to_string());
+        let mut negotiation = Negotiation::new(
+            env,
+            dir.path().to_path_buf(),
+            Instant::now() + Duration::from_secs(60),
+        );
+        let mut answered = 0;
+        for _ in 0..(MAX_ATTEMPTS * 2) {
+            if negotiation
+                .next(
+                    "ssh://git@example.com/repo.git",
+                    Some("git"),
+                    CredentialType::SSH_KEY | CredentialType::USERNAME,
+                )
+                .is_ok()
+            {
+                answered += 1;
+            } else {
+                break;
+            }
+        }
+        assert!(
+            answered < MAX_ATTEMPTS,
+            "the negotiation must end, not loop: answered {answered} times"
+        );
+        assert!(
+            negotiation
+                .next(
+                    "ssh://git@example.com/repo.git",
+                    Some("git"),
+                    CredentialType::SSH_KEY
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_negotiation_past_its_deadline_offers_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut negotiation =
+            Negotiation::new(BTreeMap::new(), dir.path().to_path_buf(), Instant::now());
+        assert!(
+            negotiation
+                .next("https://example.com/r.git", None, CredentialType::DEFAULT)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn oversized_helper_output_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = script(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\nprintf 'username=u\\npassword=p\\n'\nhead -c {} /dev/zero\n",
+                HELPER_OUTPUT_LIMIT * 2
+            ),
+        );
+        let helper = format!("!{}", path.display());
+        assert_eq!(
+            run_helper(&BTreeMap::new(), dir.path(), &helper, "protocol=https\n\n"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_whose_child_holds_stdout_cannot_outlive_the_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The helper answers, then leaves a background child holding stdout open.
+        let path = script(
+            dir.path(),
+            "#!/bin/sh\nprintf 'username=u\\npassword=p\\n'\n/bin/sleep 3600 &\nexit 0\n",
+        );
+        let helper = format!("!{}", path.display());
+        let started = Instant::now();
+        let answer = run_helper(&BTreeMap::new(), dir.path(), &helper, "protocol=https\n\n");
+        assert!(answer.is_none(), "{answer:?}");
+        assert!(
+            started.elapsed() < HELPER_TIMEOUT + Duration::from_secs(5),
+            "the helper wait is bounded: {:?}",
+            started.elapsed()
+        );
     }
 }

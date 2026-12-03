@@ -753,3 +753,131 @@ fn a_branch_name_that_reads_as_an_option_is_refused() {
         "`-D` must not be accepted as a branch name"
     );
 }
+
+#[tokio::test]
+async fn worktree_remove_refuses_the_integration_checkout() {
+    let (dir, root) = repo();
+    let git = runner(&root);
+    for target in [root.clone(), dir.path().to_path_buf(), root.join(".git")] {
+        let error = git
+            .worktree_remove(&worktree_path(&target))
+            .await
+            .expect_err("the checkout, its parent, and its Git directory are not worktrees");
+        assert!(matches!(error, Error::Path { .. }), "{error}");
+    }
+    assert!(root.join("README.md").is_file(), "the checkout survives");
+    assert!(root.join(".git").is_dir());
+}
+
+#[tokio::test]
+async fn worktree_remove_refuses_an_unrelated_directory() {
+    let (dir, root) = repo();
+    let git = runner(&root);
+    let unrelated = dir.path().join("unrelated");
+    std::fs::create_dir_all(&unrelated).expect("mkdir");
+    std::fs::write(unrelated.join("keep.txt"), "keep\n").expect("write");
+    let error = git
+        .worktree_remove(&worktree_path(&unrelated))
+        .await
+        .expect_err("an unrelated directory is not removed");
+    assert!(matches!(error, Error::Path { .. }), "{error}");
+    assert!(unrelated.join("keep.txt").is_file());
+
+    // A `.git` file that names another repository's worktree is not this repository's leftover.
+    std::fs::write(
+        unrelated.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            dir.path().join("other/.git/worktrees/x").display()
+        ),
+    )
+    .expect("write gitfile");
+    assert!(
+        git.worktree_remove(&worktree_path(&unrelated))
+            .await
+            .is_err()
+    );
+    assert!(unrelated.join("keep.txt").is_file());
+}
+
+#[tokio::test]
+async fn worktree_remove_clears_a_leftover_whose_metadata_was_pruned() {
+    let (dir, root) = repo();
+    let git = runner(&root);
+    let path = dir.path().join("leftover");
+    git.worktree_add(
+        &branch("leftover"),
+        &worktree_path(&path),
+        &git.rev_parse(&revision("main")).await.expect("base"),
+    )
+    .await
+    .expect("add");
+    // The administrative directory is gone, the checkout is not: Git no longer lists it.
+    let admin = std::fs::read_dir(root.join(".git/worktrees"))
+        .expect("admin dir")
+        .next()
+        .expect("one worktree")
+        .expect("entry")
+        .path();
+    std::fs::remove_dir_all(&admin).expect("drop metadata");
+    std::fs::write(path.join("scratch.txt"), "dirty\n").expect("write");
+
+    git.worktree_remove(&worktree_path(&path))
+        .await
+        .expect("a leftover of this repository is removed");
+    assert!(!path.exists());
+    git.worktree_remove(&worktree_path(&path))
+        .await
+        .expect("a missing path is not an error");
+
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).expect("mkdir");
+    git.worktree_remove(&worktree_path(&empty))
+        .await
+        .expect("an empty directory is removed");
+    assert!(!empty.exists());
+}
+
+#[tokio::test]
+async fn config_digests_refuse_an_unbounded_worktree_config() {
+    let (dir, root) = repo();
+    let git = runner(&root);
+    let path = dir.path().join("tree");
+    git.worktree_add(
+        &branch("tree"),
+        &worktree_path(&path),
+        &git.rev_parse(&revision("main")).await.expect("base"),
+    )
+    .await
+    .expect("add");
+    let worktree_git = runner(&path);
+    let git_dir = worktree_git
+        .git_directories()
+        .await
+        .expect("dirs")
+        .git_dir
+        .as_path()
+        .to_path_buf();
+    let untouched = worktree_git
+        .worktree_config_digest()
+        .await
+        .expect("a missing file digests as empty");
+
+    let config = git_dir.join("config.worktree");
+    std::fs::write(&config, vec![b'#'; 2 * 1024 * 1024]).expect("write");
+    assert!(worktree_git.worktree_config_digest().await.is_err());
+    assert!(worktree_git.local_config_digest().await.is_err());
+
+    std::fs::remove_file(&config).expect("remove");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/dev/zero", &config).expect("symlink");
+        assert!(worktree_git.worktree_config_digest().await.is_err());
+        assert!(worktree_git.local_config_digest().await.is_err());
+        std::fs::remove_file(&config).expect("remove");
+    }
+    assert_eq!(
+        worktree_git.worktree_config_digest().await.expect("digest"),
+        untouched
+    );
+}
