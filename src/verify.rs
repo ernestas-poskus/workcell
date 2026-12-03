@@ -286,4 +286,102 @@ mod tests {
         assert_eq!(parse_status(""), Vec::<RelativePath>::new());
         assert_eq!(parse_status(" M\n"), Vec::<RelativePath>::new());
     }
+
+    fn run(argv_values: &[&str], timeout_ms: u64, tail: usize) -> Check {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(run_command(
+                &argv(argv_values),
+                &root(),
+                &env(),
+                Timeout::new(std::time::Duration::from_millis(timeout_ms)),
+                ByteLimit::new(tail),
+                None,
+            ))
+    }
+
+    #[test]
+    fn a_passing_command_is_ok_with_its_output() {
+        let check = run(&["/bin/sh", "-c", "echo out; echo err >&2"], 10_000, 1024);
+        assert!(check.ok, "{check:?}");
+        assert!(check.is_command);
+        assert_eq!(check.exit, Some(ExitCode::new(0)));
+        assert_eq!(check.detail, "exit 0");
+        assert_eq!(check.name.as_str(), "/bin/sh -c echo out; echo err >&2");
+        assert!(check.output.contains("out\n"), "{}", check.output);
+        assert!(check.output.contains("err\n"), "{}", check.output);
+    }
+
+    #[test]
+    fn a_failing_command_reports_its_code_and_a_bounded_tail() {
+        let check = run(
+            &[
+                "/bin/sh",
+                "-c",
+                "head -c 5000 /dev/zero | tr '\\0' x; echo LAST; exit 3",
+            ],
+            10_000,
+            64,
+        );
+        assert!(!check.ok);
+        assert_eq!(check.exit, Some(ExitCode::new(3)));
+        assert!(check.detail.starts_with("exit 3\n"), "{}", check.detail);
+        assert!(check.detail.contains("LAST"), "{}", check.detail);
+        assert!(check.output.len() <= 64, "{}", check.output.len());
+        assert!(check.output.contains("LAST"), "{}", check.output);
+    }
+
+    #[test]
+    fn a_command_past_its_deadline_is_a_timed_out_failure() {
+        let check = run(&["/bin/sleep", "30"], 200, 1024);
+        assert!(!check.ok);
+        assert!(check.timed_out);
+        assert_eq!(check.exit, None);
+        assert!(check.detail.starts_with("timed out"), "{}", check.detail);
+    }
+
+    #[test]
+    fn a_verification_summarises_and_totals_only_commands() {
+        let command = Check {
+            name: CheckName::synthetic("cargo test"),
+            ok: false,
+            duration_ms: DurationMillis::new(u64::MAX),
+            is_command: true,
+            ..Check::default()
+        };
+        let other = Check {
+            name: CheckName::synthetic("tree changed"),
+            ok: true,
+            duration_ms: DurationMillis::new(5),
+            ..Check::default()
+        };
+        let verification = Verification {
+            ok: false,
+            checks: vec![command.clone(), other, command],
+            warning: None,
+            changed_paths: Vec::new(),
+        };
+        assert_eq!(verification.total_duration_ms(), u64::MAX);
+        assert_eq!(
+            verification.summary_line(),
+            "`cargo test` FAILED; `tree changed` ok; `cargo test` FAILED"
+        );
+        assert_eq!(verification.failed_checks().len(), 2);
+    }
+
+    #[test]
+    fn a_status_path_that_is_not_relative_is_skipped() {
+        let status = "?? ../escape\n M /abs\n M ok.rs\n";
+        let paths: Vec<String> = parse_status(status)
+            .iter()
+            .map(RelativePath::to_string)
+            .collect();
+        assert_eq!(paths, vec!["ok.rs"]);
+    }
+
+    #[test]
+    fn tails_of_zero_keep_nothing() {
+        assert_eq!(tail_bounded("abc", 0), "");
+        assert_eq!(tail_characters("abc", 0), "");
+    }
 }
