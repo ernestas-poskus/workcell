@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use workcell::error::Error;
 use workcell::types::{
-    BranchName, BranchPrefix, Env, RemoteName, RepoRoot, WorktreePath, WorktreeRoot,
+    AbsolutePath, BranchName, BranchPrefix, Env, RemoteName, RepoRoot, Revision, WorktreeName,
+    WorktreePath, WorktreeRoot,
 };
-use workcell::worktree::RepoSpec;
+use workcell::worktree::{PrepareOptions, RepoSpec, SiblingLink};
 
 fn env() -> Env {
     std::env::vars().collect::<BTreeMap<_, _>>().into()
@@ -38,6 +39,7 @@ fn spec(root: &Path) -> RepoSpec {
         branch_prefix: BranchPrefix::new("agent").expect("branch prefix"),
         require_clean_root: true,
         env: env(),
+        links: Vec::new(),
     }
 }
 
@@ -375,4 +377,200 @@ async fn worktree_add_existing_checks_out_branch_and_validates_path_and_branch()
         other => panic!("unexpected error: {other:?}"),
     }
     assert!(!missing_path.exists());
+}
+
+/// A checkout on `main` with no remote at all, the worktree root ignored.
+fn local_repo() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("checkout");
+    support::init(&root);
+    support::configure_user(&root, "t", "t@example.invalid");
+    support::commit(&root, ".gitignore", ".worktrees/\n");
+    (dir, root)
+}
+
+fn local_spec(root: &Path) -> RepoSpec {
+    RepoSpec {
+        require_clean_root: false,
+        ..spec(root)
+    }
+}
+
+fn revision(value: &str) -> Revision {
+    Revision::new(value).expect("revision")
+}
+
+fn sibling(name: &str, target: &Path) -> SiblingLink {
+    SiblingLink {
+        name: WorktreeName::new(name).expect("link name"),
+        target: AbsolutePath::new(target).expect("link target"),
+    }
+}
+
+#[tokio::test]
+async fn a_local_prepare_starts_from_the_requested_base_without_a_remote() {
+    let (_dir, root) = local_repo();
+    support::create_branch(&root, "lead", "main");
+    support::checkout(&root, "lead");
+    let lead_tip = support::commit(&root, "lead.txt", "lead\n").to_string();
+    support::checkout(&root, "main");
+    let options = PrepareOptions::local().with_base(revision("lead"));
+
+    let tree = local_spec(&root)
+        .prepare_with("worker", &options)
+        .await
+        .expect("prepare from the lead branch without a remote");
+
+    assert_eq!(
+        tree.base_sha.as_str(),
+        lead_tip,
+        "the worktree starts from the requested base, not main"
+    );
+    assert_eq!(tree.branch.as_str(), "agent/worker/head");
+}
+
+#[tokio::test]
+async fn a_caller_named_branch_is_used_as_is() {
+    let (_dir, root) = local_repo();
+    let options = PrepareOptions::local().with_branch(BranchName::new("feature").expect("branch"));
+
+    let tree = local_spec(&root)
+        .prepare_with("feature", &options)
+        .await
+        .expect("prepare on a caller-named branch");
+
+    assert_eq!(tree.branch.as_str(), "feature");
+    assert_eq!(
+        support::rev_parse(tree.path.as_path(), "HEAD"),
+        support::rev_parse(&root, "main")
+    );
+}
+
+#[tokio::test]
+async fn a_remote_base_ahead_leaves_the_checkout_alone_unless_asked_to_advance() {
+    let (dir, root, remote) = repo();
+    let other = dir.path().join("other");
+    clone_of(&remote, &other);
+    support::commit(&other, "remote.txt", "remote\n");
+    support::push_branch(&other, "origin", "main");
+    let before = support::rev_parse(&root, "HEAD");
+    let options = PrepareOptions::default().with_advance_root(false);
+
+    let tree = spec(&root)
+        .prepare_with("no-advance", &options)
+        .await
+        .expect("prepare");
+
+    assert_eq!(tree.base_sha.as_str(), support::rev_parse(&remote, "main"));
+    assert_eq!(
+        support::rev_parse(&root, "HEAD"),
+        before,
+        "the integration checkout must not move without advance_root"
+    );
+}
+
+#[tokio::test]
+async fn a_dirty_checkout_is_never_fast_forwarded() {
+    let (dir, root, remote) = repo();
+    let other = dir.path().join("other");
+    clone_of(&remote, &other);
+    support::commit(&other, ".gitignore", ".worktrees/\nremote\n");
+    support::push_branch(&other, "origin", "main");
+    std::fs::write(root.join(".gitignore"), "local edit\n").expect("edit");
+
+    local_spec(&root)
+        .prepare("dirty-root")
+        .await
+        .expect("prepare");
+
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).expect("read"),
+        "local edit\n",
+        "a hard reset would have discarded the uncommitted edit"
+    );
+}
+
+#[tokio::test]
+async fn sibling_links_are_created_once_next_to_the_worktrees() {
+    let (dir, root) = local_repo();
+    let target = dir.path().join("dep");
+    std::fs::create_dir(&target).expect("dep");
+    let mut spec = local_spec(&root);
+    spec.links = vec![sibling("dep", &target)];
+
+    let first = spec
+        .prepare_with("one", &PrepareOptions::local())
+        .await
+        .expect("first");
+    let second = spec
+        .prepare_with("two", &PrepareOptions::local())
+        .await
+        .expect("second");
+
+    assert_eq!(
+        std::fs::read_link(root.join(".worktrees/dep")).expect("link"),
+        target
+    );
+    assert!(
+        first.path.as_path().join("../dep").is_dir(),
+        "../dep resolves from a worktree"
+    );
+    assert!(
+        second.path.as_path().join("../dep").is_dir(),
+        "an existing link is kept"
+    );
+}
+
+#[tokio::test]
+async fn a_sibling_link_path_holding_something_else_is_refused() {
+    let (dir, root) = local_repo();
+    std::fs::create_dir_all(root.join(".worktrees/dep")).expect("occupied");
+    let mut spec = local_spec(&root);
+    spec.links = vec![sibling("dep", dir.path())];
+
+    let error = spec
+        .prepare_with("one", &PrepareOptions::local())
+        .await
+        .expect_err("occupied link path");
+
+    assert!(matches!(error, Error::Path { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn a_label_that_names_a_sibling_link_is_refused() {
+    let (dir, root) = local_repo();
+    let mut spec = local_spec(&root);
+    spec.links = vec![sibling("dep", dir.path())];
+
+    let error = spec
+        .prepare_with("dep", &PrepareOptions::local())
+        .await
+        .expect_err("label collides with a link");
+
+    assert!(matches!(error, Error::Path { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn worktrees_with_the_same_directory_name_under_different_roots_coexist() {
+    let (dir, root) = local_repo();
+    let mut first = local_spec(&root);
+    first.worktree_root = WorktreeRoot::new(dir.path().join("a")).expect("root a");
+    let mut second = local_spec(&root);
+    second.worktree_root = WorktreeRoot::new(dir.path().join("b")).expect("root b");
+    let options =
+        |name: &str| PrepareOptions::local().with_branch(BranchName::new(name).expect("branch"));
+
+    let one = first
+        .prepare_with("same", &options("one"))
+        .await
+        .expect("first");
+    let two = second
+        .prepare_with("same", &options("two"))
+        .await
+        .expect("second");
+
+    assert_ne!(
+        one.git_dir, two.git_dir,
+        "each worktree has its own admin directory"
+    );
 }

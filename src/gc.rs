@@ -90,9 +90,14 @@ pub fn under_root(root: &Path, configured_root: &Path, path: &Path) -> bool {
 /// Returns a Git failure when the repository cannot be read or a removal fails.
 pub async fn gc(spec: &RepoSpec, policy: &GcPolicy, protect: &[WorktreePath]) -> Result<GcReport> {
     let git = Git::new(spec.root.clone()).with_env(spec.env.clone());
-    let root = tokio::fs::canonicalize(spec.root.as_path())
-        .await
-        .unwrap_or_else(|_| spec.root.as_path().to_path_buf());
+    let root = canonical_or_self(spec.root.as_path()).await;
+    // Listed worktree paths are canonical, so an absolute worktree root must be too: on macOS a
+    // root under `/var` or `/tmp` is reported under `/private`.
+    let worktree_root = if spec.worktree_root().is_absolute() {
+        canonical_or_self(spec.worktree_root()).await
+    } else {
+        spec.worktree_root().to_path_buf()
+    };
     let listed = git.list_worktrees().await?;
 
     let mut protected: Vec<PathBuf> = Vec::with_capacity(protect.len());
@@ -108,7 +113,7 @@ pub async fn gc(spec: &RepoSpec, policy: &GcPolicy, protect: &[WorktreePath]) ->
             continue;
         };
         let path = entry.path;
-        if !under_root(&root, spec.worktree_root(), path.as_path()) {
+        if !under_root(&root, &worktree_root, path.as_path()) {
             continue;
         }
         if !branch.as_str().starts_with(&prefix) {

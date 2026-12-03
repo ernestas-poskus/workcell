@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0
+
+- Added `RepoSpec::prepare_with` and `PrepareOptions`: start from any revision (`with_base`),
+  use a caller-named branch (`with_branch`), skip the fetch (`PrepareOptions::local`), and keep
+  the integration checkout where it is (`with_advance_root(false)`).
+- A remote base ahead of a dirty integration checkout no longer hard-resets it; the worktree
+  starts from the remote base and the checkout is left alone.
+- Added `RepoSpec::links` (`SiblingLink`) and `RepoSpec::ensure_links`: symlinks in the worktree
+  root so `../<sibling>` paths, such as path dependencies, resolve from every worktree. A label
+  that names a link is refused. **Breaking:** `RepoSpec` has a new field.
+- Added `Git::merge_or_abort`, which restores the checkout when a merge cannot complete.
+- Two worktrees with the same directory name in different roots no longer collide on their
+  administrative directory.
+- `gc` now matches an absolute worktree root behind a symlink (for example macOS `/var`).
+- `BranchName` refuses a name starting with `-`.
+- `Error` is `#[non_exhaustive]`. **Breaking** for exhaustive matches.
+- Corrected the crate docs: Git runs in-process through libgit2.
+
 ## 0.3.0
 
 - Added the `types` module of validated primitives (`RepoRoot`, `RelativePath`,

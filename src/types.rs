@@ -377,7 +377,9 @@ impl BranchName {
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         reject_control(&value, "branch name")?;
-        if !git2::Reference::is_valid_name(&format!("refs/heads/{value}")) {
+        // Git refuses a branch that starts with `-` (it would read as an option).
+        if value.starts_with('-') || !git2::Reference::is_valid_name(&format!("refs/heads/{value}"))
+        {
             return Err(Error::Config {
                 detail: format!("invalid branch name: {value}"),
             });

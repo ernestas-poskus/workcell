@@ -5,6 +5,7 @@
 /// The crate deliberately has no exit-code notion: a binary maps these variants to its own
 /// contract. Every variant carries operator-facing detail; none carries a credential.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// A filesystem operation failed, with the path or context it happened on.
     #[error("io: {detail}")]

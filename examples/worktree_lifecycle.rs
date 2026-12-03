@@ -47,6 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         branch_prefix: BranchPrefix::new("agent")?,
         require_clean_root: true,
         env: std::env::vars().collect::<BTreeMap<_, _>>().into(),
+        links: Vec::new(),
     };
 
     // The names are deterministic, so a caller can log them before the work starts.

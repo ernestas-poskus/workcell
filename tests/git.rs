@@ -686,3 +686,70 @@ fn production_git_runner_has_no_git_child_process() {
         );
     }
 }
+
+/// A checkout where `main` and `feature` both rewrite `README.md`, so merging conflicts.
+fn conflicting_branches() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("conflict");
+    support::init(&root);
+    support::configure_user(&root, "t", "t@example.invalid");
+    support::commit(&root, "README.md", "base\n");
+    support::checkout_new(&root, "feature");
+    support::commit(&root, "README.md", "feature\n");
+    support::checkout(&root, "main");
+    support::commit(&root, "README.md", "main\n");
+    (dir, root)
+}
+
+#[tokio::test]
+async fn a_conflicting_merge_or_abort_restores_the_checkout() {
+    let (_dir, root) = conflicting_branches();
+    let head = support::rev_parse(&root, "HEAD");
+    let git = Git::new(repo_root(&root)).with_env(env().into());
+
+    let error = git
+        .merge_or_abort(&branch("feature"))
+        .await
+        .expect_err("conflicting merge");
+
+    assert!(matches!(error, Error::Git { .. }), "{error}");
+    assert_eq!(support::rev_parse(&root, "HEAD"), head, "HEAD is unchanged");
+    assert_eq!(
+        support::status_porcelain(&root),
+        "",
+        "no conflict is left behind"
+    );
+    assert!(
+        !root.join(".git/MERGE_HEAD").exists(),
+        "no merge is left in progress"
+    );
+}
+
+#[tokio::test]
+async fn merge_or_abort_refuses_a_checkout_with_tracked_changes() {
+    let (_dir, root) = conflicting_branches();
+    std::fs::write(root.join("README.md"), "edited\n").expect("edit");
+    let git = Git::new(repo_root(&root)).with_env(env().into());
+
+    let error = git
+        .merge_or_abort(&branch("feature"))
+        .await
+        .expect_err("dirty checkout");
+
+    assert!(matches!(error, Error::Path { .. }), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md")).expect("read"),
+        "edited\n",
+        "the edit survives"
+    );
+}
+
+#[test]
+fn a_branch_name_that_reads_as_an_option_is_refused() {
+    let refused = BranchName::new("-D");
+
+    assert!(
+        refused.is_err(),
+        "`-D` must not be accepted as a branch name"
+    );
+}

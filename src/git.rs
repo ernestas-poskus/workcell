@@ -238,60 +238,47 @@ impl Git {
         let env = self.env.clone();
         self.run(GitOperation::Merge, move || {
             let repo = open(root.as_path())?;
+            merge_into_head(&repo, &reference, &env)
+        })
+        .await
+    }
+
+    /// Merge `reference` like [`Git::merge`], but leave the checkout as it was when the merge
+    /// cannot complete.
+    ///
+    /// [`Git::merge`] leaves a conflicted merge in progress for a caller to resolve; this variant
+    /// is for an unattended caller that must never strand a checkout mid-merge. It refuses a
+    /// checkout with tracked changes (an abort could not tell them apart from the merge's), and on
+    /// any merge failure restores `HEAD`, the index and the working tree, then clears the merge
+    /// state.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Path`] for a checkout with tracked changes, and the merge failure (for example
+    /// conflicts) after the checkout has been restored.
+    pub async fn merge_or_abort(&self, reference: &BranchName) -> Result<()> {
+        let root = self.root.clone();
+        let reference = reference.clone();
+        let env = self.env.clone();
+        self.run(GitOperation::Merge, move || {
+            let repo = open(root.as_path())?;
+            let mut options = StatusOptions::new();
+            options.include_untracked(false).include_ignored(false);
+            let dirty = repo
+                .statuses(Some(&mut options))
+                .map_err(|error| git_error(GitOperation::Merge, error))?
+                .iter()
+                .any(|entry| entry.status() != git2::Status::CURRENT);
+            if dirty {
+                return Err(Error::Path {
+                    detail: format!("cannot merge `{reference}`: the checkout has tracked changes"),
+                });
+            }
             let head = head_commit(&repo)?;
-            let target = resolve_commit(&repo, reference.as_str())?;
-            if repo
-                .graph_descendant_of(head.id(), target.id())
-                .map_err(|error| git_error(GitOperation::Merge, error))?
-            {
-                return Ok(());
-            }
-            if repo
-                .graph_descendant_of(target.id(), head.id())
-                .map_err(|error| git_error(GitOperation::Merge, error))?
-            {
-                return fast_forward(&repo, reference.as_str());
-            }
-            let annotated = repo
-                .find_annotated_commit(target.id())
-                .map_err(|error| git_error(GitOperation::Merge, error))?;
-            repo.merge(&[&annotated], None, None)
-                .map_err(|error| git_error(GitOperation::Merge, error))?;
-            let mut index = repo
-                .index()
-                .map_err(|error| git_error(GitOperation::Merge, error))?;
-            if index.has_conflicts() {
-                return Err(Error::git(
-                    GitOperation::Merge,
-                    format!("merging `{reference}` left conflicts"),
-                ));
-            }
-            let tree_id = index
-                .write_tree()
-                .map_err(|error| git_error(GitOperation::Merge, error))?;
-            let tree = repo
-                .find_tree(tree_id)
-                .map_err(|error| git_error(GitOperation::Merge, error))?;
-            let signature = committer_signature(&repo, &env)?;
-            let message = format!("Merge branch '{reference}'");
-            let merged = repo
-                .commit(
-                    Some("HEAD"),
-                    &signature,
-                    &signature,
-                    &message,
-                    &tree,
-                    &[&head, &target],
-                )
-                .map_err(|error| git_error(GitOperation::Merge, error))?;
-            let merged = repo
-                .find_commit(merged)
-                .map_err(|error| git_error(GitOperation::Merge, error))?;
-            repo.reset(merged.as_object(), ResetType::Hard, None)
-                .map_err(|error| git_error(GitOperation::Merge, error))?;
-            repo.cleanup_state()
-                .map_err(|error| git_error(GitOperation::Merge, error))?;
-            Ok(())
+            merge_into_head(&repo, &reference, &env).inspect_err(|_| {
+                let _ = repo.reset(head.as_object(), ResetType::Hard, None);
+                let _ = repo.cleanup_state();
+            })
         })
         .await
     }
@@ -1102,11 +1089,31 @@ fn add_worktree_reference(
                 path.display()
             ),
         })?;
+    let name = worktree_admin_name(repo, name, path);
     let mut options = WorktreeAddOptions::new();
     options.reference(Some(reference));
-    repo.worktree(name, path, Some(&options))
+    repo.worktree(&name, path, Some(&options))
         .map_err(|error| git_error(operation, error))?;
     Ok(())
+}
+
+/// The administrative name (`<common>/worktrees/<name>`) for a new worktree at `path`.
+///
+/// libgit2 names it after the final path component, so two worktrees with the same basename in
+/// different directories would collide. The basename is kept when it is free; otherwise a short
+/// digest of the full path makes it unique.
+fn worktree_admin_name(repo: &Repository, basename: &str, path: &Path) -> String {
+    let taken = |name: &str| repo.commondir().join("worktrees").join(name).exists();
+    if !taken(basename) {
+        return basename.to_owned();
+    }
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    let suffix: String = digest
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{basename}-{suffix}")
 }
 
 /// The names of every linked worktree.
@@ -1122,6 +1129,66 @@ fn worktree_names(repo: &Repository, operation: GitOperation) -> Result<Vec<Stri
         }
     }
     Ok(names)
+}
+
+/// Merge `reference` into `HEAD`: nothing when already contained, a fast-forward when possible,
+/// otherwise a merge commit. Conflicts are an error that leaves the merge in progress.
+fn merge_into_head(repo: &Repository, reference: &BranchName, env: &Env) -> Result<()> {
+    let head = head_commit(repo)?;
+    let target = resolve_commit(repo, reference.as_str())?;
+    if repo
+        .graph_descendant_of(head.id(), target.id())
+        .map_err(|error| git_error(GitOperation::Merge, error))?
+        || head.id() == target.id()
+    {
+        return Ok(());
+    }
+    if repo
+        .graph_descendant_of(target.id(), head.id())
+        .map_err(|error| git_error(GitOperation::Merge, error))?
+    {
+        return fast_forward(repo, reference.as_str());
+    }
+    let annotated = repo
+        .find_annotated_commit(target.id())
+        .map_err(|error| git_error(GitOperation::Merge, error))?;
+    repo.merge(&[&annotated], None, None)
+        .map_err(|error| git_error(GitOperation::Merge, error))?;
+    let mut index = repo
+        .index()
+        .map_err(|error| git_error(GitOperation::Merge, error))?;
+    if index.has_conflicts() {
+        return Err(Error::git(
+            GitOperation::Merge,
+            format!("merging `{reference}` left conflicts"),
+        ));
+    }
+    let tree_id = index
+        .write_tree()
+        .map_err(|error| git_error(GitOperation::Merge, error))?;
+    let tree = repo
+        .find_tree(tree_id)
+        .map_err(|error| git_error(GitOperation::Merge, error))?;
+    let signature = committer_signature(repo, env)?;
+    let message = format!("Merge branch '{reference}'");
+    let merged = repo
+        .commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            &message,
+            &tree,
+            &[&head, &target],
+        )
+        .map_err(|error| git_error(GitOperation::Merge, error))?;
+    let merged = repo
+        .find_commit(merged)
+        .map_err(|error| git_error(GitOperation::Merge, error))?;
+    repo.reset(merged.as_object(), ResetType::Hard, None)
+        .map_err(|error| git_error(GitOperation::Merge, error))?;
+    repo.cleanup_state()
+        .map_err(|error| git_error(GitOperation::Merge, error))?;
+    Ok(())
 }
 
 /// Fast-forward the current branch to `reference`.

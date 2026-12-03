@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::types::{
-    BranchName, BranchPrefix, CommitId, Env, GitCommonDirectory, GitDirectory, ReferenceName,
-    RemoteName, RepoRoot, Revision, WorktreeName, WorktreePath, WorktreeRoot,
+    AbsolutePath, BranchName, BranchPrefix, CommitId, Env, GitCommonDirectory, GitDirectory,
+    ReferenceName, RemoteName, RepoRoot, Revision, WorktreeName, WorktreePath, WorktreeRoot,
 };
 
 /// Everything a repository needs to cut and clean up a worktree.
@@ -33,6 +33,81 @@ pub struct RepoSpec {
     pub require_clean_root: bool,
     /// The environment every Git process receives.
     pub env: Env,
+    /// Symlinks kept in the worktree root next to every worktree, so a checkout's relative paths
+    /// that leave it (`../sibling`, for example a path dependency) still resolve.
+    pub links: Vec<SiblingLink>,
+}
+
+/// One symlink `<worktree root>/<name> -> <target>`.
+///
+/// A worktree at `<worktree root>/<slug>` sees it as `../<name>`, the same relative path the
+/// integration checkout uses for a sibling directory `<parent>/<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingLink {
+    /// The link's file name in the worktree root.
+    pub name: WorktreeName,
+    /// What it points at.
+    pub target: AbsolutePath,
+}
+
+/// How [`RepoSpec::prepare_with`] cuts a worktree.
+///
+/// The default is [`RepoSpec::prepare`]'s behaviour: fetch the remote, start from the newest of
+/// the local and remote base branch, and fast-forward a clean integration checkout to the remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use]
+pub struct PrepareOptions {
+    /// Start from this revision instead of the configured base branch.
+    pub base: Option<Revision>,
+    /// Use this branch name instead of `<prefix>/<slug>/head`.
+    pub branch: Option<BranchName>,
+    /// Fetch the remote before choosing the base.
+    pub fetch: bool,
+    /// Fast-forward the integration checkout when the remote base is ahead of it. The checkout is
+    /// only moved when it is also clean; otherwise the worktree starts from the remote base and the
+    /// checkout is left alone.
+    pub advance_root: bool,
+}
+
+impl Default for PrepareOptions {
+    fn default() -> Self {
+        Self {
+            base: None,
+            branch: None,
+            fetch: true,
+            advance_root: true,
+        }
+    }
+}
+
+impl PrepareOptions {
+    /// Work from local state only: no fetch, and the integration checkout is never moved.
+    pub fn local() -> Self {
+        Self {
+            fetch: false,
+            advance_root: false,
+            ..Self::default()
+        }
+    }
+
+    /// Start from `base` instead of the configured base branch.
+    pub fn with_base(mut self, base: Revision) -> Self {
+        self.base = Some(base);
+        self
+    }
+
+    /// Whether a clean integration checkout is fast-forwarded to a remote base that is ahead.
+    pub fn with_advance_root(mut self, advance_root: bool) -> Self {
+        self.advance_root = advance_root;
+        self
+    }
+
+    /// Check the worktree out on `branch` instead of a generated name.
+    pub fn with_branch(mut self, branch: BranchName) -> Self {
+        self.branch = Some(branch);
+        self
+    }
 }
 
 /// One prepared worktree.
@@ -93,54 +168,70 @@ impl RepoSpec {
 
     /// Fetch the base and cut one worktree on a new branch.
     ///
+    /// The same as [`RepoSpec::prepare_with`] with [`PrepareOptions::default`].
+    ///
     /// # Errors
     ///
     /// Refuses a dirty integration checkout ([`Error::Path`]), an existing branch or worktree
     /// path (also [`Error::Path`]), and a base that Git cannot resolve or that has diverged
     /// ([`Error::Git`]).
     pub async fn prepare(&self, label: &str) -> Result<Worktree> {
+        self.prepare_with(label, &PrepareOptions::default()).await
+    }
+
+    /// Cut one worktree on a new branch, as `options` describe.
+    ///
+    /// The worktree lives at `<worktree root>/<slug of label>`. Its branch is
+    /// [`PrepareOptions::branch`] or `<prefix>/<slug>/head`, and it starts from
+    /// [`PrepareOptions::base`] or the configured base branch. Every [`RepoSpec::links`] entry is
+    /// created in the worktree root first.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a dirty integration checkout when [`RepoSpec::require_clean_root`] is set, an
+    /// existing branch or worktree path, a label that names a link, or a link path occupied by
+    /// something else ([`Error::Path`]); a base that Git cannot resolve or that has diverged
+    /// ([`Error::Git`]).
+    pub async fn prepare_with(&self, label: &str, options: &PrepareOptions) -> Result<Worktree> {
         if self.require_clean_root {
             self.ensure_clean().await?;
         }
         let git = self.git();
-        let remote = self.remote.as_str();
         let base_branch = self.base_branch.as_str();
-        let (branch, path) = self.names(label)?;
+        let generated = options.branch.is_none();
+        let (branch, path) = match &options.branch {
+            Some(branch) => (branch.clone(), self.names(label)?.1),
+            None => self.names(label)?,
+        };
+        let name = slug(label);
+        if self.links.iter().any(|link| link.name == name) {
+            return Err(Error::Path {
+                detail: format!("worktree collision: `{name}` is a sibling link"),
+            });
+        }
         let branch_name = branch.as_str();
-        let (ancestor, _) = branch_name
-            .rsplit_once('/')
-            .expect("a generated branch contains `/`");
-        if base_branch == ancestor || base_branch.starts_with(&format!("{ancestor}/")) {
+        let ancestor = branch_name.rsplit_once('/').map(|(ancestor, _)| ancestor);
+        if generated
+            && let Some(ancestor) = ancestor
+            && (base_branch == ancestor || base_branch.starts_with(&format!("{ancestor}/")))
+        {
             return Err(Error::Config {
                 detail: format!(
                     "configured base branch `{base_branch}` is at or under the run ref directory `{ancestor}`"
                 ),
             });
         }
-        git.fetch(&self.remote).await?;
-        let remote_base = format!("{remote}/{base_branch}");
-        let remote_sha = git.rev_parse(&Revision::new(&remote_base)?).await?;
-        let local_ref = format!("refs/heads/{base_branch}");
-        let local_sha = git.rev_parse(&Revision::new(&local_ref)?).await?;
-        // A local integration queue can advance the base branch beyond the remote; a worktree must
-        // start from the newest local integration point, not a stale remote ref.
-        let remote_rev = Revision::new(remote_sha.as_str())?;
-        let local_rev = Revision::new(local_sha.as_str())?;
-        let base_sha = if git.is_ancestor(&remote_rev, &local_rev).await? {
-            local_sha
-        } else if git.is_ancestor(&local_rev, &remote_rev).await? {
-            self.fast_forward_root(&git, &remote_base, base_branch)
-                .await?;
-            remote_sha
-        } else {
-            return Err(Error::git(
-                "git merge-base --is-ancestor",
-                format!("local `{base_branch}` and `{remote_base}` diverged"),
-            ));
+        if options.fetch {
+            git.fetch(&self.remote).await?;
+        }
+        let base_sha = match &options.base {
+            Some(base) => git.rev_parse(base).await?,
+            None => self.base_commit(&git, options).await?,
         };
-        if git
-            .show_ref(&ReferenceName::new(format!("refs/heads/{ancestor}"))?)
-            .await?
+        if let Some(ancestor) = ancestor
+            && git
+                .show_ref(&ReferenceName::new(format!("refs/heads/{ancestor}"))?)
+                .await?
         {
             return Err(Error::Path {
                 detail: format!("worktree collision: branch `{ancestor}` already exists"),
@@ -167,6 +258,7 @@ impl RepoSpec {
                 .await
                 .map_err(|error| Error::io(&parent.display().to_string(), error))?;
         }
+        self.ensure_links().await?;
         git.worktree_add(&branch, &path, &base_sha).await?;
         let (git_dir, git_common_dir) = self.discover_git_dirs(path.as_path()).await?;
         let worktree = Worktree {
@@ -176,14 +268,22 @@ impl RepoSpec {
             git_dir: GitDirectory::new(git_dir)?,
             git_common_dir: GitCommonDirectory::new(git_common_dir)?,
         };
-        let (run_ref_dir, run_reflog_dir) = worktree.run_ref_dirs()?;
+        let (run_ref_dir, run_reflog_dir) = match worktree.run_ref_dirs() {
+            Ok(dirs) => dirs,
+            // A caller-named branch outside a namespace has no run ref directory to grant.
+            Err(_) if !generated => return Ok(worktree),
+            Err(error) => {
+                self.remove(&worktree).await?;
+                return Err(error);
+            }
+        };
         let base_ref = worktree
             .git_common_dir
             .as_path()
             .join("refs")
             .join("heads")
             .join(base_branch);
-        if base_ref.starts_with(&run_ref_dir) {
+        if generated && base_ref.starts_with(&run_ref_dir) {
             let _ = git.worktree_remove(&worktree.path).await;
             let _ = git.branch_delete(&worktree.branch).await;
             return Err(Error::Config {
@@ -201,6 +301,84 @@ impl RepoSpec {
             .await
             .map_err(|error| Error::io(&run_reflog_dir.display().to_string(), error))?;
         Ok(worktree)
+    }
+
+    /// The base commit of the configured base branch: the local branch, or the remote one when it
+    /// is ahead after a fetch.
+    async fn base_commit(&self, git: &Git, options: &PrepareOptions) -> Result<CommitId> {
+        let base_branch = self.base_branch.as_str();
+        let local_ref = format!("refs/heads/{base_branch}");
+        let local_sha = git.rev_parse(&Revision::new(&local_ref)?).await?;
+        if !options.fetch {
+            return Ok(local_sha);
+        }
+        let remote_base = format!("{}/{base_branch}", self.remote.as_str());
+        let remote_sha = git.rev_parse(&Revision::new(&remote_base)?).await?;
+        // A local integration queue can advance the base branch beyond the remote; a worktree must
+        // start from the newest local integration point, not a stale remote ref.
+        let remote_rev = Revision::new(remote_sha.as_str())?;
+        let local_rev = Revision::new(local_sha.as_str())?;
+        if git.is_ancestor(&remote_rev, &local_rev).await? {
+            Ok(local_sha)
+        } else if git.is_ancestor(&local_rev, &remote_rev).await? {
+            // Fast-forwarding is a hard reset of the integration checkout: never over changes.
+            if options.advance_root && git.status().await?.is_empty() {
+                self.fast_forward_root(git, &remote_base, base_branch)
+                    .await?;
+            }
+            Ok(remote_sha)
+        } else {
+            Err(Error::git(
+                "git merge-base --is-ancestor",
+                format!("local `{base_branch}` and `{remote_base}` diverged"),
+            ))
+        }
+    }
+
+    /// Create every [`RepoSpec::links`] entry in the worktree root; an existing correct link is
+    /// kept.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Path`] when a link's path holds anything other than a link to its target, and
+    /// [`Error::Io`] when the root or a link cannot be created.
+    pub async fn ensure_links(&self) -> Result<()> {
+        if self.links.is_empty() {
+            return Ok(());
+        }
+        let root = self.resolved_worktree_root();
+        tokio::fs::create_dir_all(&root)
+            .await
+            .map_err(|error| Error::io(&root.display().to_string(), error))?;
+        for link in &self.links {
+            let path = root.join(link.name.as_str());
+            match tokio::fs::read_link(&path).await {
+                Ok(existing) if existing == link.target.as_path() => continue,
+                Ok(existing) => {
+                    return Err(Error::Path {
+                        detail: format!(
+                            "sibling link {} points at {}, not {}",
+                            path.display(),
+                            existing.display(),
+                            link.target
+                        ),
+                    });
+                }
+                Err(_) if tokio::fs::symlink_metadata(&path).await.is_ok() => {
+                    return Err(Error::Path {
+                        detail: format!(
+                            "sibling link {} is occupied by a file or directory",
+                            path.display()
+                        ),
+                    });
+                }
+                Err(_) => {}
+            }
+            tokio::fs::symlink(link.target.as_path(), &path)
+                .await
+                .map_err(|error| Error::io(&path.display().to_string(), error))?;
+        }
+        Ok(())
     }
 
     /// Remove a worktree and its branch.
@@ -478,6 +656,7 @@ mod tests {
             branch_prefix: BranchPrefix::new("agent").expect("branch prefix"),
             require_clean_root: true,
             env: Env::empty(),
+            links: Vec::new(),
         }
     }
 

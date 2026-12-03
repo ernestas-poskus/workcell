@@ -40,6 +40,7 @@ fn spec(root: &Path) -> RepoSpec {
         branch_prefix: BranchPrefix::new("agent").expect("branch prefix"),
         require_clean_root: true,
         env: env().into(),
+        links: Vec::new(),
     }
 }
 
@@ -352,4 +353,33 @@ async fn reap_merged_removes_clean_merged_worktrees_with_untracked_residue() {
     assert_eq!(forced_run.removed.len(), 2, "{forced_run:?}");
     assert!(!tracked_dirty.exists());
     assert!(!unmerged.exists());
+}
+
+#[tokio::test]
+async fn an_absolute_worktree_root_behind_a_symlink_is_collected() {
+    let (dir, root) = repo();
+    let real = dir.path().join("trees");
+    std::fs::create_dir(&real).expect("trees");
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&real, &alias).expect("alias");
+    let mut spec = spec(&root);
+    spec.worktree_root = WorktreeRoot::new(&alias).expect("absolute root");
+    add_worktree(&root, "agent/merged", &alias.join("merged"), false);
+
+    let report = gc(
+        &spec,
+        &GcPolicy {
+            dry_run: true,
+            ..GcPolicy::default()
+        },
+        &[],
+    )
+    .await
+    .expect("dry run");
+
+    assert_eq!(
+        report.planned.len(),
+        1,
+        "the merged worktree is found: {report:?}"
+    );
 }
