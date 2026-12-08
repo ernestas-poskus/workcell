@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `RepoSpec::remove_checked` removes a worktree and its branch and returns a `Removal` saying what
+- `RepoSpec::remove_checked` (and `remove_path`, for a bare path and branch) removes a worktree and its branch and returns a `Removal` saying what
   existed, instead of swallowing every error as `remove` does. A path Git does not list is refused.
 - `Git::default_branch` and `RepoSpec::detect_base_branch` find the default branch: the target of
   `refs/remotes/<remote>/HEAD`, else a local `main`, else a local `master`. Nothing is fetched.

@@ -431,13 +431,23 @@ impl RepoSpec {
     /// The Git or path failure that stopped removal, for example a path that is not a worktree of
     /// this repository.
     pub async fn remove_checked(&self, worktree: &Worktree) -> Result<Removal> {
+        self.remove_path(&worktree.path, &worktree.branch).await
+    }
+
+    /// Like [`RepoSpec::remove_checked`], for a caller that tracks only the worktree path and
+    /// branch name rather than a [`Worktree`].
+    ///
+    /// # Errors
+    ///
+    /// As [`RepoSpec::remove_checked`].
+    pub async fn remove_path(&self, path: &WorktreePath, branch: &BranchName) -> Result<Removal> {
         let git = self.git();
-        let worktree_removed = worktree.path.as_path().exists();
-        git.worktree_remove(&worktree.path).await?;
-        let reference = ReferenceName::new(format!("refs/heads/{}", worktree.branch.as_str()))?;
+        let worktree_removed = path.as_path().exists();
+        git.worktree_remove(path).await?;
+        let reference = ReferenceName::new(format!("refs/heads/{}", branch.as_str()))?;
         let branch_deleted = git.show_ref(&reference).await?;
         if branch_deleted {
-            git.branch_delete(&worktree.branch).await?;
+            git.branch_delete(branch).await?;
         }
         git.worktree_prune().await?;
         Ok(Removal {
