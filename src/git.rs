@@ -191,6 +191,67 @@ impl Git {
         .await
     }
 
+    /// The repository's default branch.
+    ///
+    /// The branch `refs/remotes/<remote>/HEAD` points at when it exists; otherwise the local
+    /// `main`, then the local `master`. Nothing is fetched.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] when no candidate exists.
+    pub async fn default_branch(&self, remote: &RemoteName) -> Result<BranchName> {
+        let root = self.root.clone();
+        let remote = remote.clone();
+        self.run(GitOperation::ShowRef, move || {
+            let repo = open(root.as_path())?;
+            let prefix = format!("refs/remotes/{}/", remote.as_str());
+            let target = repo
+                .find_reference(&format!("{prefix}HEAD"))
+                .ok()
+                .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_owned));
+            if let Some(name) = target.as_deref().and_then(|t| t.strip_prefix(&prefix)) {
+                return BranchName::new(name);
+            }
+            for candidate in ["main", "master"] {
+                if repo
+                    .find_reference(&format!("refs/heads/{candidate}"))
+                    .is_ok()
+                {
+                    return BranchName::new(candidate);
+                }
+            }
+            Err(Error::Config {
+                detail: format!(
+                    "no default branch: {prefix}HEAD is unset and neither main nor master exists"
+                ),
+            })
+        })
+        .await
+    }
+
+    /// The paths with unresolved conflicts in the index, sorted and deduplicated.
+    pub async fn conflicted_paths(&self) -> Result<Vec<RelativePath>> {
+        let root = self.root.clone();
+        self.run(GitOperation::Status, move || {
+            let repo = open(root.as_path())?;
+            let index = repo
+                .index()
+                .map_err(|error| git_error(GitOperation::Status, error))?;
+            let conflicts = index
+                .conflicts()
+                .map_err(|error| git_error(GitOperation::Status, error))?;
+            let mut paths = std::collections::BTreeSet::new();
+            for conflict in conflicts {
+                let conflict = conflict.map_err(|error| git_error(GitOperation::Status, error))?;
+                if let Some(entry) = conflict.our.or(conflict.their).or(conflict.ancestor) {
+                    paths.insert(path_from_bytes(&entry.path));
+                }
+            }
+            paths.into_iter().map(RelativePath::new).collect()
+        })
+        .await
+    }
+
     /// Whether `ancestor` is an ancestor of `descendant`.
     ///
     /// A revision that does not resolve to a commit answers `false`, matching the old exit-status

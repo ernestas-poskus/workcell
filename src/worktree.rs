@@ -13,7 +13,8 @@ use crate::error::{Error, Result};
 use crate::git::Git;
 use crate::types::{
     AbsolutePath, BranchName, BranchPrefix, CommitId, Env, GitCommonDirectory, GitDirectory,
-    ReferenceName, RemoteName, RepoRoot, Revision, WorktreeName, WorktreePath, WorktreeRoot,
+    ReferenceName, RelativePath, RemoteName, RepoRoot, Revision, WorktreeName, WorktreePath,
+    WorktreeRoot,
 };
 
 /// Everything a repository needs to cut and clean up a worktree.
@@ -123,6 +124,33 @@ pub struct Worktree {
     pub git_dir: GitDirectory,
     /// The repository's common Git directory.
     pub git_common_dir: GitCommonDirectory,
+}
+
+/// What [`RepoSpec::remove_checked`] removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub struct Removal {
+    /// The worktree directory existed and was removed.
+    pub worktree_removed: bool,
+    /// The branch existed and was deleted.
+    pub branch_deleted: bool,
+}
+
+/// The outcome of [`RepoSpec::land`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use]
+pub enum Landing {
+    /// The branch was rebased onto the base and the integration checkout fast-forwarded to it.
+    Landed {
+        /// The commit the base branch now points at.
+        head: CommitId,
+    },
+    /// The rebase hit conflicts; it was aborted and nothing changed on the base.
+    Conflict {
+        /// The conflicted paths, sorted.
+        paths: Vec<RelativePath>,
+    },
 }
 
 /// A filesystem- and ref-safe slug.
@@ -391,6 +419,67 @@ impl RepoSpec {
         let _ = git.branch_delete(&worktree.branch).await;
         let _ = git.worktree_prune().await;
         Ok(())
+    }
+
+    /// Remove a worktree and its branch, reporting failures.
+    ///
+    /// Unlike [`RepoSpec::remove`] nothing is swallowed: a worktree or branch that is already
+    /// gone is reported in the [`Removal`], while any other failure is returned.
+    ///
+    /// # Errors
+    ///
+    /// The Git or path failure that stopped removal, for example a path that is not a worktree of
+    /// this repository.
+    pub async fn remove_checked(&self, worktree: &Worktree) -> Result<Removal> {
+        let git = self.git();
+        let worktree_removed = worktree.path.as_path().exists();
+        git.worktree_remove(&worktree.path).await?;
+        let reference = ReferenceName::new(format!("refs/heads/{}", worktree.branch.as_str()))?;
+        let branch_deleted = git.show_ref(&reference).await?;
+        if branch_deleted {
+            git.branch_delete(&worktree.branch).await?;
+        }
+        git.worktree_prune().await?;
+        Ok(Removal {
+            worktree_removed,
+            branch_deleted,
+        })
+    }
+
+    /// Land a worktree's branch on the base branch: rebase it onto the base inside the worktree,
+    /// then fast-forward the integration checkout to the rebased head.
+    ///
+    /// The integration checkout must have the base branch checked out. A rebase conflict is
+    /// aborted and returned as [`Landing::Conflict`], leaving the worktree on its original branch
+    /// head and the base untouched.
+    ///
+    /// # Errors
+    ///
+    /// A Git failure other than a rebase conflict, such as an unreadable repository or a base
+    /// that moved while the fast-forward ran.
+    pub async fn land(&self, worktree: &Worktree) -> Result<Landing> {
+        let inside = Git::new(RepoRoot::new(worktree.path.as_path())?).with_env(self.env.clone());
+        let base = Revision::new(format!("refs/heads/{}", self.base_branch.as_str()))?;
+        if let Err(error) = inside.rebase(&base).await {
+            let paths = inside.conflicted_paths().await.unwrap_or_default();
+            let _ = inside.rebase_abort().await;
+            if paths.is_empty() {
+                return Err(error);
+            }
+            return Ok(Landing::Conflict { paths });
+        }
+        let head = inside.rev_parse(&Revision::new("HEAD")?).await?;
+        self.git().merge_ff_only_to(&head).await?;
+        Ok(Landing::Landed { head })
+    }
+
+    /// The repository's default branch, as [`Git::default_branch`] resolves it for this spec.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] when no default branch can be found.
+    pub async fn detect_base_branch(&self) -> Result<BranchName> {
+        self.git().default_branch(&self.remote).await
     }
 
     /// Prune stale worktree metadata.

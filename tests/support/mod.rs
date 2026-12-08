@@ -389,3 +389,31 @@ pub fn ls_tree(dir: &Path) -> String {
     .expect("walk fixture tree");
     names.join("\n")
 }
+
+/// Rename the local branch `from` to `to`, like `git branch -m`.
+pub fn rename_branch(dir: &Path, from: &str, to: &str) {
+    let repo = open(dir);
+    let mut branch = repo
+        .find_branch(from, git2::BranchType::Local)
+        .unwrap_or_else(|error| panic!("find branch {from}: {error}"));
+    branch
+        .rename(to, false)
+        .unwrap_or_else(|error| panic!("rename {from} to {to}: {error}"));
+}
+
+/// Point the symbolic reference `name` at `target`, like `git symbolic-ref`.
+pub fn symbolic_ref_set(dir: &Path, name: &str, target: &str) {
+    open(dir)
+        .reference_symbolic(name, target, true, "fixture symbolic ref")
+        .unwrap_or_else(|error| panic!("symbolic ref {name}: {error}"));
+}
+
+/// How many parents the commit at `rev` has.
+pub fn parent_count(dir: &Path, rev: &str) -> usize {
+    open(dir)
+        .revparse_single(rev)
+        .unwrap_or_else(|error| panic!("rev-parse {rev}: {error}"))
+        .peel_to_commit()
+        .expect("commit")
+        .parent_count()
+}

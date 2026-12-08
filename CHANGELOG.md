@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `RepoSpec::remove_checked` removes a worktree and its branch and returns a `Removal` saying what
+  existed, instead of swallowing every error as `remove` does. A path Git does not list is refused.
+- `Git::default_branch` and `RepoSpec::detect_base_branch` find the default branch: the target of
+  `refs/remotes/<remote>/HEAD`, else a local `main`, else a local `master`. Nothing is fetched.
+- `Git::conflicted_paths` lists the paths with unresolved index conflicts.
+- `RepoSpec::land` rebases a worktree's branch onto the base inside the worktree, then
+  fast-forwards the integration checkout to the rebased head. A conflict aborts the rebase and is
+  returned as `Landing::Conflict` with the conflicted paths; the base and branch are untouched.
+
 - **Security:** `RepoSpec::prepare`/`prepare_with`/`remote_base` resolve the remote base as
   `refs/remotes/<remote>/<base>`. The short `<remote>/<base>` resolved a local branch with that
   spelling first, so a planted `refs/heads/origin/main` became the base of every new worktree and

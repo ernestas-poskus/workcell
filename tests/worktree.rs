@@ -597,3 +597,171 @@ async fn a_local_branch_named_like_the_remote_base_cannot_shadow_it() {
     assert!(!root.join("planted.txt").exists());
     assert!(!tree.path.as_path().join("planted.txt").exists());
 }
+
+fn worktree_dir(tree: &workcell::worktree::Worktree) -> PathBuf {
+    tree.path.as_path().to_path_buf()
+}
+
+#[tokio::test]
+async fn remove_checked_reports_what_it_removed_and_a_second_call_reports_nothing() {
+    let (_dir, root, _remote) = repo();
+    let spec = spec(&root);
+    let tree = spec
+        .prepare_with("done", &PrepareOptions::local())
+        .await
+        .expect("prepare");
+
+    let first = spec.remove_checked(&tree).await.expect("first removal");
+    let second = spec.remove_checked(&tree).await.expect("second removal");
+
+    assert_eq!(
+        (first.worktree_removed, first.branch_deleted),
+        (true, true),
+        "the first removal must report both the worktree and the branch: {first:?}"
+    );
+    assert_eq!(
+        (second.worktree_removed, second.branch_deleted),
+        (false, false),
+        "removing again must report nothing left to remove: {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn remove_checked_refuses_a_directory_that_is_not_a_worktree_of_the_repository() {
+    let (dir, root, _remote) = repo();
+    let spec = spec(&root);
+    let tree = spec
+        .prepare_with("stray", &PrepareOptions::local())
+        .await
+        .expect("prepare");
+    let stranger = dir.path().join("stranger");
+    std::fs::create_dir_all(stranger.join("sub")).expect("stranger dir");
+    std::fs::write(stranger.join("keep.txt"), "mine").expect("stranger file");
+    let impostor = workcell::worktree::Worktree {
+        path: WorktreePath::new(&stranger).expect("worktree path"),
+        ..tree
+    };
+
+    let result = spec.remove_checked(&impostor).await;
+
+    assert!(
+        matches!(result, Err(Error::Path { .. })),
+        "a directory Git does not list must be refused, got {result:?}"
+    );
+    assert!(
+        stranger.join("keep.txt").exists(),
+        "the refused directory must be left untouched"
+    );
+}
+
+#[tokio::test]
+async fn the_default_branch_is_main_when_there_is_no_remote_head() {
+    let (_dir, root, _remote) = repo();
+
+    let branch = spec(&root).detect_base_branch().await.expect("default");
+
+    assert_eq!(branch.as_str(), "main", "main is the first fallback");
+}
+
+#[tokio::test]
+async fn the_default_branch_is_master_when_only_master_exists() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("checkout");
+    support::init(&root);
+    support::configure_user(&root, "t", "t@example.invalid");
+    support::commit(&root, "a.txt", "a");
+    support::rename_branch(&root, "main", "master");
+
+    let branch = spec(&root).detect_base_branch().await.expect("default");
+
+    assert_eq!(branch.as_str(), "master", "master is the second fallback");
+}
+
+#[tokio::test]
+async fn the_default_branch_follows_the_remote_head_when_it_is_set() {
+    let (_dir, root, _remote) = repo();
+    support::create_branch(&root, "trunk", "main");
+    support::push_branch(&root, "origin", "trunk");
+    support::symbolic_ref_set(
+        &root,
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/trunk",
+    );
+
+    let branch = spec(&root).detect_base_branch().await.expect("default");
+
+    assert_eq!(branch.as_str(), "trunk", "origin/HEAD wins over main");
+}
+
+#[tokio::test]
+async fn landing_rebases_the_branch_and_fast_forwards_the_base_linearly() {
+    let (_dir, root, _remote) = repo();
+    let spec = spec(&root);
+    let tree = spec
+        .prepare_with("feature", &PrepareOptions::local())
+        .await
+        .expect("prepare");
+    support::commit_file(&worktree_dir(&tree), "feature.txt", "f", "add feature");
+    support::commit_file(&root, "other.txt", "o", "add other");
+
+    let landing = spec.land(&tree).await.expect("land");
+
+    let workcell::worktree::Landing::Landed { head } = landing else {
+        panic!("a disjoint change must land, got {landing:?}");
+    };
+    assert_eq!(
+        head.as_str(),
+        support::rev_parse(&root, "HEAD"),
+        "the integration checkout must point at the rebased head"
+    );
+    assert_eq!(
+        support::parent_count(&root, "HEAD"),
+        1,
+        "landing must be linear, with no merge commit"
+    );
+    assert!(
+        root.join("feature.txt").exists() && root.join("other.txt").exists(),
+        "the base must hold both the feature and the commit that moved it"
+    );
+}
+
+#[tokio::test]
+async fn a_conflicting_branch_is_aborted_and_leaves_the_base_and_branch_untouched() {
+    let (_dir, root, _remote) = repo();
+    support::commit_file(&root, "shared.txt", "base\n", "add shared");
+    let spec = spec(&root);
+    let tree = spec
+        .prepare_with("clash", &PrepareOptions::local())
+        .await
+        .expect("prepare");
+    support::commit_file(
+        &worktree_dir(&tree),
+        "shared.txt",
+        "branch\n",
+        "branch edit",
+    );
+    support::commit_file(&root, "shared.txt", "main\n", "main edit");
+    let base_before = support::rev_parse(&root, "HEAD");
+    let branch_before = support::rev_parse(&worktree_dir(&tree), "HEAD");
+
+    let landing = spec.land(&tree).await.expect("land");
+
+    let workcell::worktree::Landing::Conflict { paths } = landing else {
+        panic!("an overlapping edit must conflict, got {landing:?}");
+    };
+    assert_eq!(
+        paths.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["shared.txt"],
+        "the conflict must name the clashing file"
+    );
+    assert_eq!(
+        support::rev_parse(&root, "HEAD"),
+        base_before,
+        "a conflict must not move the base"
+    );
+    assert_eq!(
+        support::rev_parse(&worktree_dir(&tree), "HEAD"),
+        branch_before,
+        "the aborted rebase must restore the branch head"
+    );
+}
