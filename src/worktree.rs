@@ -387,31 +387,33 @@ impl RepoSpec {
             .map_err(|error| Error::io(&root.display().to_string(), error))?;
         for link in &self.links {
             let path = root.join(link.name.as_str());
-            match tokio::fs::read_link(&path).await {
-                Ok(existing) if existing == link.target.as_path() => continue,
-                Ok(existing) => {
-                    return Err(Error::Path {
-                        detail: format!(
-                            "sibling link {} points at {}, not {}",
-                            path.display(),
-                            existing.display(),
-                            link.target
-                        ),
-                    });
+            match tokio::fs::symlink(link.target.as_path(), &path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match tokio::fs::read_link(&path).await {
+                        Ok(existing) if existing == link.target.as_path() => continue,
+                        Ok(existing) => {
+                            return Err(Error::Path {
+                                detail: format!(
+                                    "sibling link {} points at {}, not {}",
+                                    path.display(),
+                                    existing.display(),
+                                    link.target
+                                ),
+                            });
+                        }
+                        Err(_) => {
+                            return Err(Error::Path {
+                                detail: format!(
+                                    "sibling link {} is occupied by a file or directory",
+                                    path.display()
+                                ),
+                            });
+                        }
+                    }
                 }
-                Err(_) if tokio::fs::symlink_metadata(&path).await.is_ok() => {
-                    return Err(Error::Path {
-                        detail: format!(
-                            "sibling link {} is occupied by a file or directory",
-                            path.display()
-                        ),
-                    });
-                }
-                Err(_) => {}
+                Err(error) => return Err(Error::io(&path.display().to_string(), error)),
             }
-            tokio::fs::symlink(link.target.as_path(), &path)
-                .await
-                .map_err(|error| Error::io(&path.display().to_string(), error))?;
         }
         Ok(())
     }

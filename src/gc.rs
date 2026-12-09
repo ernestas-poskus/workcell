@@ -97,9 +97,10 @@ pub async fn gc(spec: &RepoSpec, policy: &GcPolicy, protect: &[WorktreePath]) ->
     let worktree_root = canonical_or_self(&root.join(spec.worktree_root())).await;
     let listed = git.list_worktrees().await?;
 
-    let mut protected: Vec<PathBuf> = Vec::with_capacity(protect.len());
+    let mut protected: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::with_capacity(protect.len());
     for path in protect {
-        protected.push(canonical_or_self(path.as_path()).await);
+        protected.insert(canonical_or_self(path.as_path()).await);
     }
 
     let mut report = GcReport::default();
@@ -110,12 +111,13 @@ pub async fn gc(spec: &RepoSpec, policy: &GcPolicy, protect: &[WorktreePath]) ->
             continue;
         };
         let path = entry.path;
+        let canonical_path = canonical_or_self(path.as_path()).await;
         // The integration checkout is never a candidate, even when the worktree root contains it
         // and it sits on a prefixed branch.
-        if canonical_or_self(path.as_path()).await == root {
+        if canonical_path == root {
             continue;
         }
-        if !under_root(&root, &worktree_root, path.as_path()) {
+        if !under_root(&root, &worktree_root, &canonical_path) {
             continue;
         }
         if !branch.as_str().starts_with(&prefix) {
@@ -124,7 +126,7 @@ pub async fn gc(spec: &RepoSpec, policy: &GcPolicy, protect: &[WorktreePath]) ->
                 .push((path, "branch prefix does not match".to_owned()));
             continue;
         }
-        if protected.contains(&canonical_or_self(path.as_path()).await) {
+        if protected.contains(&canonical_path) {
             report
                 .skipped
                 .push((path, "protected by the caller".to_owned()));
@@ -185,7 +187,9 @@ pub async fn gc(spec: &RepoSpec, policy: &GcPolicy, protect: &[WorktreePath]) ->
         git.branch_delete(&branch).await?;
         report.removed.push(GcEntry { path, branch });
     }
-    let _ = git.worktree_prune().await;
+    if !policy.dry_run {
+        let _ = git.worktree_prune().await;
+    }
     Ok(report)
 }
 

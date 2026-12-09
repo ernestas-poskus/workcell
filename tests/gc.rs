@@ -459,3 +459,29 @@ async fn a_relative_worktree_root_behind_a_symlink_is_collected() {
         "the merged worktree behind a relative symlinked root must be found: {report:?}"
     );
 }
+
+#[tokio::test]
+async fn dry_run_does_not_prune_stale_worktree_metadata() {
+    let (_dir, root) = repo();
+    let spec = spec(&root);
+    let vanished = root.join(".worktrees/vanished");
+    add_worktree(&root, "agent/vanished", &vanished, false);
+    std::fs::remove_dir_all(&vanished).expect("remove directory");
+    assert!(support::worktree_list_porcelain(&root).contains("vanished"));
+
+    let _report = gc(
+        &spec,
+        &GcPolicy {
+            dry_run: true,
+            ..GcPolicy::default()
+        },
+        &[],
+    )
+    .await
+    .expect("dry run");
+
+    assert!(
+        support::worktree_list_porcelain(&root).contains("vanished"),
+        "dry_run must not mutate worktree metadata by pruning"
+    );
+}

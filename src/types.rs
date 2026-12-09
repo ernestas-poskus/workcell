@@ -448,7 +448,11 @@ impl RemoteName {
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         reject_control(&value, "remote name")?;
-        if value.contains('/') || value.chars().any(char::is_whitespace) {
+        if value.contains('/')
+            || value.starts_with('-')
+            || value.chars().any(char::is_whitespace)
+            || !git2::Reference::is_valid_name(&format!("refs/remotes/{value}/HEAD"))
+        {
             return Err(Error::Config {
                 detail: format!("invalid remote name: {value}"),
             });
@@ -1121,7 +1125,9 @@ mod tests {
     #[test]
     fn remote_and_reference_names_are_validated() {
         assert!(RemoteName::new("origin").is_ok());
-        for bad in ["", "a/b", "a b", "a\nb"] {
+        for bad in [
+            "", "a/b", "a b", "a\nb", ".", "..", "-origin", "a..b", "a~1",
+        ] {
             assert!(RemoteName::new(bad).is_err(), "{bad:?}");
         }
         assert!(ReferenceName::new("HEAD").is_ok());

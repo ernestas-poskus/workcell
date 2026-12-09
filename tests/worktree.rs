@@ -824,3 +824,28 @@ async fn a_higher_level_ancestor_branch_collision_is_refused() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn concurrent_ensure_links_succeeds_without_race_failure() {
+    let (dir, root) = local_repo();
+    let target = dir.path().join("dep");
+    std::fs::create_dir(&target).expect("dep");
+    let mut spec = local_spec(&root);
+    spec.links = vec![sibling("dep", &target)];
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let cloned = spec.clone();
+        handles.push(tokio::spawn(async move { cloned.ensure_links().await }));
+    }
+    for handle in handles {
+        handle
+            .await
+            .expect("join")
+            .expect("concurrent ensure_links must succeed");
+    }
+    assert_eq!(
+        std::fs::read_link(root.join(".worktrees/dep")).expect("link"),
+        target
+    );
+}
