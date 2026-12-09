@@ -167,7 +167,8 @@ async fn read_one(
     let truncated = !read_all || cut_at_boundary || original_bytes > consumed as u64;
     // The total cap is the limiting factor only when it is below the per-file cap (otherwise the
     // per-file cap would have shortened the file anyway).
-    let total_cut = original_bytes > remaining as u64 && remaining < max_file_bytes;
+    let total_cut = (original_bytes > remaining as u64 || lossy.len() > remaining)
+        && remaining < max_file_bytes;
 
     Ok((
         InstructionFile {
@@ -411,5 +412,17 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
         assert!(open_regular(&link).await.is_none());
         assert!(open_regular(&target).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn lossy_utf8_expansion_cut_by_total_cap_marks_total_truncated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 3 raw bytes including one invalid UTF-8 byte; lossy decoding produces 5 bytes ("a\u{FFFD}b").
+        std::fs::write(dir.path().join("AGENTS.md"), [b'a', 0xff, b'b']).expect("write");
+        let bundle = load(dir.path(), &spec(&["AGENTS.md"], 3, 10)).await;
+        assert_eq!(bundle.files.len(), 1);
+        assert_eq!(bundle.files[0].body, "a");
+        assert!(bundle.files[0].truncated);
+        assert!(bundle.total_truncated);
     }
 }

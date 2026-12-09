@@ -295,6 +295,18 @@ async fn run_with_stall_on(
             detail: "the argv is empty; there is no process to start".to_owned(),
         });
     };
+    if *shutdown.borrow() {
+        return Ok(Outcome {
+            exit_code: None,
+            timed_out: false,
+            stalled: false,
+            interrupted: true,
+            stdout: String::new(),
+            stderr: String::new(),
+            log_path: Some(spec.log_path),
+            duration: DurationMillis::from_duration(started.elapsed()),
+        });
+    }
     if let Some(parent) = spec.log_path.as_path().parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -331,6 +343,7 @@ async fn run_with_stall_on(
     let log = Arc::new(Mutex::new(LogWriter {
         file: log_file,
         written: 0,
+        marked: false,
     }));
     let log_capped = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -498,6 +511,7 @@ async fn stalled(
 struct LogWriter {
     file: tokio::fs::File,
     written: u64,
+    marked: bool,
 }
 
 /// Pump one stream into the log and a bounded memory buffer.
@@ -518,18 +532,20 @@ async fn pump(
         activity.send_replace(clock.now());
         if !log_capped.load(std::sync::atomic::Ordering::Relaxed) {
             let mut writer = log.lock().await;
-            if writer.written < MAX_LOG_BYTES {
-                let take = (read as u64).min(MAX_LOG_BYTES - writer.written) as usize;
+            let room = MAX_LOG_BYTES.saturating_sub(writer.written);
+            let take = (read as u64).min(room) as usize;
+            if take > 0 {
                 let _ = writer.file.write_all(&buffer[..take]).await;
                 writer.written = writer.written.saturating_add(take as u64);
-                if writer.written >= MAX_LOG_BYTES {
-                    log_capped.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if take < read {
+                if !writer.marked {
+                    writer.marked = true;
                     let _ = writer
                         .file
                         .write_all(b"\n[workcell] log truncated at its size cap\n")
                         .await;
                 }
-            } else {
                 log_capped.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -979,6 +995,32 @@ mod tests {
             "reaping a group that exits on SIGTERM must not stall for KILL_GRACE: {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn an_already_set_shutdown_returns_interrupted_without_spawning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        let log_path = dir.path().join("run.log");
+        let (sender, mut shutdown) = channel();
+        let _ = sender.send(true);
+        let outcome = run_with_stall(
+            spec(
+                &["/bin/sh", "-c", &format!("touch '{}'", marker.display())],
+                dir.path(),
+                log_path.clone(),
+            ),
+            Timeout::new(Duration::from_secs(10)),
+            Timeout::new(Duration::ZERO),
+            &mut shutdown,
+            None,
+        )
+        .await
+        .expect("returns interrupted");
+        assert!(outcome.interrupted, "{outcome:?}");
+        assert!(!outcome.succeeded());
+        assert!(!marker.exists(), "child must not have been spawned");
+        assert!(!log_path.exists(), "log must not have been created");
     }
 }
 

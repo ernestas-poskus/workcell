@@ -138,7 +138,7 @@ pub async fn run_command(
         }
     };
     check.duration_ms = DurationMillis::from_duration(started.elapsed());
-    let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
+    let combined = combine_streams(&outcome.stdout, &outcome.stderr);
     check.output = tail_bounded(&combined, output_tail.get());
     if outcome.timed_out {
         check.timed_out = true;
@@ -159,9 +159,29 @@ pub async fn run_command(
             .exit
             .map_or_else(|| "signal".to_owned(), |code| code.to_string());
         let tail = tail_characters(&combined, output_tail.get());
-        format!("exit {code}\n{tail}")
+        if tail.is_empty() {
+            format!("exit {code}")
+        } else {
+            format!("exit {code}\n{tail}")
+        }
     };
     check
+}
+
+/// Join stdout and stderr without introducing blank lines when either stream is empty.
+fn combine_streams(stdout: &str, stderr: &str) -> String {
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout.to_owned(),
+        (true, false) => stderr.to_owned(),
+        (false, false) => {
+            if stdout.ends_with('\n') {
+                format!("{stdout}{stderr}")
+            } else {
+                format!("{stdout}\n{stderr}")
+            }
+        }
+    }
 }
 
 /// The last at most `max` bytes, starting at a UTF-8 character boundary.
@@ -211,7 +231,11 @@ pub fn parse_status(status: &str) -> Vec<RelativePath> {
             } else {
                 path
             };
-            RelativePath::new(path.trim_matches('"')).ok()
+            let unquoted = path
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(path);
+            RelativePath::new(unquoted).ok()
         })
         .collect()
 }
@@ -428,5 +452,17 @@ mod tests {
         assert!(check.timed_out);
         assert_eq!(check.detail, "timed out after 500ms");
         assert!(check.output.contains("before-timeout"), "{}", check.output);
+    }
+
+    #[test]
+    fn a_silent_command_has_empty_output_and_clean_failure_detail() {
+        let ok = run(&["/bin/sh", "-c", "exit 0"], 5_000, 1024);
+        assert!(ok.ok);
+        assert_eq!(ok.output, "");
+
+        let fail = run(&["/bin/sh", "-c", "exit 7"], 5_000, 1024);
+        assert!(!fail.ok);
+        assert_eq!(fail.output, "");
+        assert_eq!(fail.detail, "exit 7");
     }
 }
