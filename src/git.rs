@@ -658,6 +658,22 @@ impl Git {
                     detail: format!("worktree collision: branch `{branch}` already exists"),
                 });
             }
+            if std::fs::symlink_metadata(path.as_path()).is_ok() {
+                return Err(Error::Path {
+                    detail: format!(
+                        "the worktree path `{}` already exists",
+                        path.as_path().display()
+                    ),
+                });
+            }
+            if let Some(parent) = path
+                .as_path()
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| Error::io(&parent.display().to_string(), error))?;
+            }
             let base_oid = Oid::from_str(base.as_str())
                 .map_err(|error| git_error(GitOperation::WorktreeAdd, error))?;
             let base_commit = repo
@@ -701,7 +717,7 @@ impl Git {
                 .map_err(|_| Error::Path {
                     detail: format!("branch `{branch}` is not a local branch"),
                 })?;
-            if path.as_path().exists() {
+            if std::fs::symlink_metadata(path.as_path()).is_ok() {
                 return Err(Error::Path {
                     detail: format!(
                         "the worktree path `{}` already exists",
@@ -886,18 +902,19 @@ impl Git {
             let tree = repo
                 .find_tree(tree_id)
                 .map_err(|error| git_error(GitOperation::CommitAll, error))?;
-            let parent = head_commit(&repo)?;
+            let parent = match repo.head() {
+                Ok(head) => Some(
+                    head.peel_to_commit()
+                        .map_err(|error| git_error(GitOperation::Head, error))?,
+                ),
+                Err(error) if error.code() == ErrorCode::UnbornBranch => None,
+                Err(error) => return Err(git_error(GitOperation::Head, error)),
+            };
+            let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
             let author = author_signature(&repo, &env)?;
             let committer = committer_signature(&repo, &env)?;
             let oid = repo
-                .commit(
-                    Some("HEAD"),
-                    &author,
-                    &committer,
-                    &message,
-                    &tree,
-                    &[&parent],
-                )
+                .commit(Some("HEAD"), &author, &committer, &message, &tree, &parents)
                 .map_err(|error| git_error(GitOperation::CommitAll, error))?;
             typed_commit_id(oid).map(Some)
         })
@@ -1207,7 +1224,17 @@ fn worktree_admin_name(repo: &Repository, basename: &str, path: &Path) -> String
         .take(4)
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    format!("{basename}-{suffix}")
+    let candidate = format!("{basename}-{suffix}");
+    if !taken(&candidate) {
+        return candidate;
+    }
+    for index in 1u64.. {
+        let next = format!("{candidate}-{index}");
+        if !taken(&next) {
+            return next;
+        }
+    }
+    unreachable!("u64 counter exhausted")
 }
 
 /// Remove a directory Git no longer lists as a worktree, but only when it is safe to.
@@ -1261,6 +1288,12 @@ fn points_into(dot_git: &Path, common: &Path) -> bool {
         return false;
     };
     let gitdir = Path::new(gitdir.trim());
+    if !matches!(
+        gitdir.components().next_back(),
+        Some(std::path::Component::Normal(_))
+    ) {
+        return false;
+    }
     let gitdir = match dot_git.parent() {
         Some(parent) if gitdir.is_relative() => parent.join(gitdir),
         _ => gitdir.to_path_buf(),

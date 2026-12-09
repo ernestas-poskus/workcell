@@ -263,17 +263,20 @@ fn helper_entries(config: &Config, url: &str) -> Vec<String> {
             order += 1;
         }
     }
-    matched.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-    let mut helpers = Vec::new();
-    for (_, _, value) in matched {
-        // git treats an empty helper value as "clear the previous list".
+    // Apply empty-value resets from least specific to most specific (in config order within each
+    // specificity), so a global `helper =` clears earlier global entries without wiping a more
+    // specific scoped helper, while a scoped `helper =` still overrides global entries.
+    matched.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    let mut surviving: Vec<(usize, usize, String)> = Vec::new();
+    for (specificity, order, value) in matched {
         if value.trim().is_empty() {
-            helpers.clear();
+            surviving.clear();
         } else {
-            helpers.push(value);
+            surviving.push((specificity, order, value));
         }
     }
-    helpers
+    surviving.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    surviving.into_iter().map(|(_, _, value)| value).collect()
 }
 
 /// Whether a `credential.<pattern>.helper` pattern matches the URL, as Git's URL matching does.
@@ -778,6 +781,40 @@ mod tests {
         assert_eq!(
             with_path,
             "protocol=https\nhost=example.com\npath=acme/repo.git\n\n"
+        );
+    }
+
+    #[test]
+    fn a_global_clear_does_not_wipe_a_more_specific_helper_while_a_scoped_clear_does() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config");
+        std::fs::write(
+            &config_path,
+            "[credential]\n\thelper =\n\thelper = global\n[credential \"https://github.com\"]\n\thelper = scoped\n",
+        )
+        .expect("write config");
+        let mut config = Config::new().expect("config");
+        config
+            .add_file(&config_path, ConfigLevel::Global, false)
+            .expect("add config");
+        assert_eq!(
+            helper_entries(&config, "https://github.com/acme/repo.git"),
+            vec!["scoped".to_owned(), "global".to_owned()]
+        );
+
+        let scoped_clear_path = dir.path().join("config-scoped-clear");
+        std::fs::write(
+            &scoped_clear_path,
+            "[credential]\n\thelper = global\n[credential \"https://github.com\"]\n\thelper =\n\thelper = scoped-only\n",
+        )
+        .expect("write config");
+        let mut scoped_config = Config::new().expect("config");
+        scoped_config
+            .add_file(&scoped_clear_path, ConfigLevel::Global, false)
+            .expect("add config");
+        assert_eq!(
+            helper_entries(&scoped_config, "https://github.com/acme/repo.git"),
+            vec!["scoped-only".to_owned()]
         );
     }
 

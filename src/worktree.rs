@@ -256,14 +256,17 @@ impl RepoSpec {
             Some(base) => git.rev_parse(base).await?,
             None => self.base_commit(&git, options).await?,
         };
-        if let Some(ancestor) = ancestor
-            && git
+        let mut cursor = branch_name;
+        while let Some((ancestor, _)) = cursor.rsplit_once('/') {
+            if git
                 .show_ref(&ReferenceName::new(format!("refs/heads/{ancestor}"))?)
                 .await?
-        {
-            return Err(Error::Path {
-                detail: format!("worktree collision: branch `{ancestor}` already exists"),
-            });
+            {
+                return Err(Error::Path {
+                    detail: format!("worktree collision: branch `{ancestor}` already exists"),
+                });
+            }
+            cursor = ancestor;
         }
         if git
             .show_ref(&ReferenceName::new(format!("refs/heads/{branch_name}"))?)

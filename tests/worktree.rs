@@ -810,3 +810,17 @@ async fn a_dangling_symlink_at_the_worktree_path_is_refused() {
         .expect_err("dangling symlink must be refused");
     assert!(matches!(err, Error::Path { .. }), "{err}");
 }
+
+#[tokio::test]
+async fn a_higher_level_ancestor_branch_collision_is_refused() {
+    let (_dir, root) = local_repo();
+    support::create_branch(&root, "agent", "main");
+    let err = local_spec(&root)
+        .prepare_with("demo-93", &PrepareOptions::local())
+        .await
+        .expect_err("ancestor branch collision");
+    assert!(
+        matches!(err, Error::Path { ref detail } if detail.contains("branch `agent` already exists")),
+        "{err}"
+    );
+}

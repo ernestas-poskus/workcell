@@ -993,3 +993,65 @@ async fn commit_all_honors_git_author_environment_variables() {
     assert_eq!(head.committer().name().ok(), Some("Bob Committer"));
     assert_eq!(head.committer().email().ok(), Some("bob@example.invalid"));
 }
+
+#[tokio::test]
+async fn commit_all_creates_the_initial_commit_on_an_unborn_head() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("unborn");
+    support::init(&root);
+    support::configure_user(&root, "t", "t@example.invalid");
+    std::fs::write(root.join("first.txt"), "hello\n").expect("write");
+
+    let git = runner(&root);
+    assert!(git.head().await.is_none());
+    let commit = git
+        .commit_all("initial commit")
+        .await
+        .expect("commit")
+        .expect("created");
+    assert_eq!(git.head().await, Some(commit));
+    assert!(git.status().await.expect("status").is_empty());
+}
+
+#[tokio::test]
+async fn worktree_remove_refuses_gitdir_parent_traversal_inside_worktrees() {
+    let (dir, root) = repo();
+    let git = runner(&root);
+    let decoy = dir.path().join("decoy");
+    std::fs::create_dir_all(&decoy).expect("mkdir");
+    std::fs::write(decoy.join("keep.txt"), "keep\n").expect("write");
+    std::fs::write(
+        decoy.join(".git"),
+        format!("gitdir: {}/worktrees/..\n", root.join(".git").display()),
+    )
+    .expect("write gitfile");
+
+    let err = git
+        .worktree_remove(&worktree_path(&decoy))
+        .await
+        .expect_err("parent traversal must not match a worktree");
+    assert!(matches!(err, Error::Path { .. }), "{err}");
+    assert!(decoy.join("keep.txt").is_file());
+}
+
+#[tokio::test]
+async fn worktree_add_creates_missing_parents_and_refuses_existing_path() {
+    let (dir, root) = repo();
+    let git = runner(&root);
+    let base = git.rev_parse(&revision("main")).await.expect("base");
+    let nested = dir.path().join("deep/nested/tree");
+    git.worktree_add(&branch("nested-branch"), &worktree_path(&nested), &base)
+        .await
+        .expect("worktree_add creates missing parents");
+    assert!(nested.is_dir());
+
+    let err = git
+        .worktree_add(&branch("other-branch"), &worktree_path(&nested), &base)
+        .await
+        .expect_err("existing path must be refused");
+    assert!(matches!(err, Error::Path { .. }), "{err}");
+    assert!(
+        !support::show_ref_exists(&root, "refs/heads/other-branch"),
+        "a refused path collision must not leave a stray branch behind"
+    );
+}
