@@ -975,6 +975,9 @@ impl Git {
                 true
             })
             .map_err(|error| git_error(GitOperation::Diff, error))?;
+            if total > keep as u64 {
+                trim_incomplete_utf8_tail(&mut patch);
+            }
             let mut patch = String::from_utf8_lossy(&patch).into_owned();
             let truncated_from =
                 (total > keep as u64 || patch.len() > keep).then_some(ByteSize::new(total));
@@ -1401,21 +1404,15 @@ fn merge_into_head(repo: &Repository, reference: &BranchName, env: &Env) -> Resu
         .map_err(|error| git_error(GitOperation::Merge, error))?;
     let signature = committer_signature(repo, env)?;
     let message = format!("Merge branch '{reference}'");
-    let merged = repo
-        .commit(
-            Some("HEAD"),
-            &signature,
-            &signature,
-            &message,
-            &tree,
-            &[&head, &target],
-        )
-        .map_err(|error| git_error(GitOperation::Merge, error))?;
-    let merged = repo
-        .find_commit(merged)
-        .map_err(|error| git_error(GitOperation::Merge, error))?;
-    repo.reset(merged.as_object(), ResetType::Hard, None)
-        .map_err(|error| git_error(GitOperation::Merge, error))?;
+    repo.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        &message,
+        &tree,
+        &[&head, &target],
+    )
+    .map_err(|error| git_error(GitOperation::Merge, error))?;
     repo.cleanup_state()
         .map_err(|error| git_error(GitOperation::Merge, error))?;
     Ok(())
@@ -1442,8 +1439,22 @@ fn fast_forward_to(repo: &Repository, target: &git2::Commit<'_>, reference: &str
             format!("`{reference}` is not a fast-forward of HEAD"),
         ));
     }
-    repo.reset(target.as_object(), ResetType::Hard, None)
-        .map_err(|error| git_error(GitOperation::MergeFfOnly, error))
+    let mut checkout = git2::build::CheckoutBuilder::new();
+    checkout.safe();
+    repo.checkout_tree(target.as_object(), Some(&mut checkout))
+        .map_err(|error| git_error(GitOperation::MergeFfOnly, error))?;
+    let mut head_ref = repo
+        .head()
+        .map_err(|error| git_error(GitOperation::MergeFfOnly, error))?;
+    if head_ref.is_branch() {
+        head_ref
+            .set_target(target.id(), "fast-forward")
+            .map_err(|error| git_error(GitOperation::MergeFfOnly, error))?;
+    } else {
+        repo.set_head_detached(target.id())
+            .map_err(|error| git_error(GitOperation::MergeFfOnly, error))?;
+    }
+    Ok(())
 }
 
 /// The author signature from `GIT_AUTHOR_*`, falling back to [`committer_signature`].
@@ -1592,6 +1603,34 @@ fn digest_from_hasher(hasher: &Sha256) -> Result<Digest> {
         digest.push_str(&format!("{byte:02x}"));
     }
     Digest::new(digest)
+}
+
+/// Drop a trailing incomplete UTF-8 sequence left by slicing raw bytes at a cap.
+fn trim_incomplete_utf8_tail(bytes: &mut Vec<u8>) {
+    let len = bytes.len();
+    let max_back = len.min(3);
+    for back in 1..=max_back {
+        let start = len - back;
+        let b = bytes[start];
+        if b < 0x80 {
+            return;
+        }
+        if (b & 0xC0) != 0x80 {
+            let expected = if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                return;
+            };
+            if back < expected {
+                bytes.truncate(start);
+            }
+            return;
+        }
+    }
 }
 
 /// Wrap a libgit2 error with the logical operation, never an environment or a credential.

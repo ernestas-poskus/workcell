@@ -136,8 +136,14 @@ impl Negotiation {
         while self.ssh_keys_tried < DEFAULT_KEYS.len() {
             let key = home.join(".ssh").join(DEFAULT_KEYS[self.ssh_keys_tried]);
             self.ssh_keys_tried += 1;
+            let pub_key = key.with_extension("pub");
             if key.is_file()
-                && let Ok(credential) = Cred::ssh_key(user, None, &key, None)
+                && let Ok(credential) = Cred::ssh_key(
+                    user,
+                    pub_key.is_file().then_some(pub_key.as_path()),
+                    &key,
+                    None,
+                )
             {
                 return Some(credential);
             }

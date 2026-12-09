@@ -849,3 +849,29 @@ async fn concurrent_ensure_links_succeeds_without_race_failure() {
         target
     );
 }
+
+#[tokio::test]
+async fn land_refuses_dirty_or_wrong_branch_worktree() {
+    let (_dir, root, _remote) = repo();
+    let spec = spec(&root);
+    let tree = spec
+        .prepare_with("guard", &PrepareOptions::local())
+        .await
+        .expect("prepare");
+    support::commit_file(&worktree_dir(&tree), "feature.txt", "v1\n", "v1");
+
+    // Uncommitted tracked change inside the worktree must be refused and preserved.
+    std::fs::write(worktree_dir(&tree).join("feature.txt"), "uncommitted\n").expect("write");
+    let err = spec.land(&tree).await.expect_err("dirty worktree");
+    assert!(matches!(err, Error::Path { .. }), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(worktree_dir(&tree).join("feature.txt")).expect("read"),
+        "uncommitted\n"
+    );
+    std::fs::write(worktree_dir(&tree).join("feature.txt"), "v1\n").expect("restore");
+
+    // A worktree switched to a different branch must be refused.
+    support::checkout_new(&worktree_dir(&tree), "unrelated");
+    let err = spec.land(&tree).await.expect_err("wrong branch");
+    assert!(matches!(err, Error::Git { .. }), "{err}");
+}

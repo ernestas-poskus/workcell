@@ -1055,3 +1055,48 @@ async fn worktree_add_creates_missing_parents_and_refuses_existing_path() {
         "a refused path collision must not leave a stray branch behind"
     );
 }
+
+#[tokio::test]
+async fn merge_ff_only_refuses_to_clobber_dirty_tracked_file() {
+    let (_dir, root) = repo();
+    let git = runner(&root);
+    support::checkout_new(&root, "topic");
+    support::commit(&root, "README.md", "topic change\n");
+    support::checkout(&root, "main");
+    std::fs::write(root.join("README.md"), "uncommitted local edit\n").expect("write");
+
+    let err = git
+        .merge_ff_only(&branch("topic"))
+        .await
+        .expect_err("fast-forward must not overwrite dirty tracked files");
+    assert!(matches!(err, Error::Git { .. }), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md")).expect("read"),
+        "uncommitted local edit\n"
+    );
+}
+
+#[tokio::test]
+async fn diff_truncation_does_not_emit_replacement_char_on_multibyte_utf8() {
+    let (_dir, root) = repo();
+    let git = runner(&root);
+    let content = format!("{}\n", "🦀".repeat(40));
+    std::fs::write(root.join("README.md"), &content).expect("write");
+    let full = git
+        .diff(None, ByteLimit::new(64 * 1024))
+        .await
+        .expect("full diff");
+    let first_crab = full.patch.find('🦀').expect("emoji in diff");
+
+    // Cut 3 bytes into the 4-byte emoji so naive slicing would produce a trailing U+FFFD.
+    let truncated = git
+        .diff(None, ByteLimit::new(first_crab + 3))
+        .await
+        .expect("truncated diff");
+    assert!(truncated.truncated_from.is_some());
+    assert!(
+        !truncated.patch.contains('\u{FFFD}'),
+        "truncated valid UTF-8 diff must not end with U+FFFD: {:?}",
+        truncated.patch
+    );
+}

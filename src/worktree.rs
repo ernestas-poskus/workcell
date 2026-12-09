@@ -291,7 +291,14 @@ impl RepoSpec {
         }
         self.ensure_links().await?;
         git.worktree_add(&branch, &path, &base_sha).await?;
-        let (git_dir, git_common_dir) = self.discover_git_dirs(path.as_path()).await?;
+        let (git_dir, git_common_dir) = match self.discover_git_dirs(path.as_path()).await {
+            Ok(dirs) => dirs,
+            Err(error) => {
+                let _ = git.worktree_remove(&path).await;
+                let _ = git.branch_delete(&branch).await;
+                return Err(error);
+            }
+        };
         let worktree = Worktree {
             path,
             branch,
@@ -504,6 +511,38 @@ impl RepoSpec {
             });
         }
         let inside = Git::new(RepoRoot::new(worktree.path.as_path())?).with_env(self.env.clone());
+        let inside_branch = inside.branch_name().await?.ok_or_else(|| {
+            Error::git(
+                "git rev-parse --abbrev-ref HEAD",
+                format!(
+                    "the worktree is not on branch `{}` (HEAD is detached or unborn)",
+                    worktree.branch
+                ),
+            )
+        })?;
+        if inside_branch != worktree.branch {
+            return Err(Error::git(
+                "git symbolic-ref --short HEAD",
+                format!(
+                    "the worktree is on `{inside_branch}`, not `{}`",
+                    worktree.branch
+                ),
+            ));
+        }
+        let inside_tracked = inside.tracked_status().await?;
+        if !inside_tracked.is_empty() {
+            let changed: Vec<String> = inside_tracked
+                .iter()
+                .take(8)
+                .map(ToString::to_string)
+                .collect();
+            return Err(Error::Path {
+                detail: format!(
+                    "the worktree has uncommitted tracked changes: {}",
+                    changed.join(", ")
+                ),
+            });
+        }
         let base = Revision::new(format!("refs/heads/{}", self.base_branch.as_str()))?;
         if let Err(error) = inside.rebase(&base).await {
             let paths = inside.conflicted_paths().await.unwrap_or_default();

@@ -76,8 +76,29 @@ impl GcReport {
 /// Whether `path` belongs under the configured worktree root.
 #[must_use]
 pub fn under_root(root: &Path, configured_root: &Path, path: &Path) -> bool {
-    let base = root.join(configured_root);
-    path.starts_with(&base) && path != base
+    let base = normalize_lexical(&root.join(configured_root));
+    let candidate = normalize_lexical(path);
+    candidate.starts_with(&base) && candidate != base
+}
+
+/// Lexically collapse `.` and `..` components without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Collect stale worktrees and branches, never touching a protected path.
@@ -239,6 +260,21 @@ mod tests {
             root,
             Path::new(".worktrees"),
             Path::new("/repo/.worktrees")
+        ));
+    }
+
+    #[test]
+    fn under_root_normalizes_parent_segments() {
+        let root = Path::new("/repo");
+        assert!(under_root(
+            root,
+            Path::new("../worktrees"),
+            Path::new("/worktrees/one")
+        ));
+        assert!(!under_root(
+            root,
+            Path::new("../worktrees"),
+            Path::new("/other/one")
         ));
     }
 
