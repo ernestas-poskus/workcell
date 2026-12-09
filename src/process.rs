@@ -70,7 +70,18 @@ pub struct ProcessSpec {
 ///
 /// As [`run`]: a missing binary, an unusable log target, or a process that cannot be spawned.
 pub async fn capture(argv: Argv, cwd: AbsolutePath, env: Env, timeout: Timeout) -> Result<Outcome> {
-    let log_path = create_private_log().await?;
+    capture_in(&std::env::temp_dir(), argv, cwd, env, timeout).await
+}
+
+/// Internal capture helper rooted at `directory` so tests can verify log cleanup in isolation.
+async fn capture_in(
+    directory: &std::path::Path,
+    argv: Argv,
+    cwd: AbsolutePath,
+    env: Env,
+    timeout: Timeout,
+) -> Result<Outcome> {
+    let log_path = create_private_log_in(directory).await?;
     let mut guard = TempFileGuard::new(log_path.clone());
     let spec = ProcessSpec {
         argv,
@@ -110,14 +121,13 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Create a fresh, owner-only file in the platform temp directory for a throwaway log.
+/// Create a fresh, owner-only file in `directory` for a throwaway log.
 ///
 /// The temp directory is shared, so the file is created exclusively (`O_EXCL` never follows a
 /// planted symlink) under an unpredictable name, and readable by its owner alone.
-async fn create_private_log() -> Result<std::path::PathBuf> {
+async fn create_private_log_in(directory: &std::path::Path) -> Result<std::path::PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let directory = std::env::temp_dir();
     let mut last_error = None;
     for _ in 0..16 {
         let unique = std::time::SystemTime::now()
@@ -295,7 +305,7 @@ async fn run_with_stall_on(
             detail: "the argv is empty; there is no process to start".to_owned(),
         });
     };
-    if *shutdown.borrow() {
+    if *shutdown.borrow() || shutdown.has_changed().is_err() {
         return Ok(Outcome {
             exit_code: None,
             timed_out: false,
@@ -455,7 +465,7 @@ async fn run_with_stall_on(
     }
     let stdout = collect(stdout_pump).await;
     let stderr = collect(stderr_pump).await;
-    if let Ok(mut writer) = log.try_lock() {
+    if let Ok(mut writer) = tokio::time::timeout(Duration::from_millis(200), log.lock()).await {
         let _ = writer.file.flush().await;
     }
 
@@ -582,6 +592,8 @@ async fn collect(handle: Option<tokio::task::JoinHandle<Vec<u8>>>) -> Vec<u8> {
 async fn group_alive(pid: u32) -> bool {
     Command::new("/bin/kill")
         .args(["-0", "--", &format!("-{pid}")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .await
@@ -596,6 +608,8 @@ async fn terminate(child: &mut Child, program: &str, group: Option<u32>) {
         let group = format!("-{pid}");
         let signalled = Command::new("/bin/kill")
             .args(["-TERM", "--", &group])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .await
@@ -603,6 +617,8 @@ async fn terminate(child: &mut Child, program: &str, group: Option<u32>) {
         if !signalled {
             let _ = Command::new("/bin/kill")
                 .args(["-TERM", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
                 .await;
@@ -638,6 +654,8 @@ async fn terminate(child: &mut Child, program: &str, group: Option<u32>) {
         let group = format!("-{pid}");
         let _ = Command::new("/bin/kill")
             .args(["-KILL", "--", &group])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .await;
@@ -1022,6 +1040,32 @@ mod tests {
         assert!(!marker.exists(), "child must not have been spawned");
         assert!(!log_path.exists(), "log must not have been created");
     }
+
+    #[tokio::test]
+    async fn a_dropped_shutdown_sender_returns_interrupted_without_spawning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("ran");
+        let log_path = dir.path().join("run.log");
+        let (sender, mut shutdown) = channel();
+        drop(sender);
+        let outcome = run_with_stall(
+            spec(
+                &["/bin/sh", "-c", &format!("touch '{}'", marker.display())],
+                dir.path(),
+                log_path.clone(),
+            ),
+            Timeout::new(Duration::from_secs(10)),
+            Timeout::new(Duration::ZERO),
+            &mut shutdown,
+            None,
+        )
+        .await
+        .expect("returns interrupted");
+        assert!(outcome.interrupted, "{outcome:?}");
+        assert!(!outcome.succeeded());
+        assert!(!marker.exists(), "child must not have been spawned");
+        assert!(!log_path.exists(), "log must not have been created");
+    }
 }
 
 #[cfg(test)]
@@ -1073,9 +1117,9 @@ mod capture_tests {
 mod log_file_tests {
     use super::*;
 
-    fn capture_logs() -> std::collections::BTreeSet<std::path::PathBuf> {
+    fn capture_logs_in(dir: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
         let prefix = format!("workcell-capture-{}-", std::process::id());
-        std::fs::read_dir(std::env::temp_dir())
+        std::fs::read_dir(dir)
             .expect("temp dir")
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| {
@@ -1089,8 +1133,9 @@ mod log_file_tests {
     #[tokio::test]
     async fn capture_removes_its_log_when_the_program_cannot_start() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let before = capture_logs();
-        let error = capture(
+        let log_dir = tempfile::tempdir().expect("log dir");
+        let error = capture_in(
+            log_dir.path(),
             Argv::new([dir.path().join("missing-program").display().to_string()]).expect("argv"),
             AbsolutePath::new(dir.path()).expect("cwd"),
             Env::empty(),
@@ -1099,17 +1144,18 @@ mod log_file_tests {
         .await
         .expect_err("a missing program cannot start");
         assert!(matches!(error, Error::Process { .. }), "{error}");
-        let leaked: Vec<_> = capture_logs().difference(&before).cloned().collect();
+        let leaked = capture_logs_in(log_dir.path());
         assert!(leaked.is_empty(), "capture leaked {leaked:?}");
     }
 
     #[tokio::test]
     async fn capture_removes_its_log_when_cancelled() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let before = capture_logs();
+        let log_dir = tempfile::tempdir().expect("log dir");
         let timed_out = tokio::time::timeout(
             Duration::from_millis(100),
-            capture(
+            capture_in(
+                log_dir.path(),
                 Argv::new(["/bin/sleep", "30"]).expect("argv"),
                 AbsolutePath::new(dir.path()).expect("cwd"),
                 Env::empty(),
@@ -1118,7 +1164,7 @@ mod log_file_tests {
         )
         .await;
         assert!(timed_out.is_err(), "outer timeout must cancel capture");
-        let leaked: Vec<_> = capture_logs().difference(&before).cloned().collect();
+        let leaked = capture_logs_in(log_dir.path());
         assert!(leaked.is_empty(), "cancelled capture leaked {leaked:?}");
     }
 
@@ -1126,8 +1172,9 @@ mod log_file_tests {
     #[tokio::test]
     async fn a_capture_log_is_private_and_never_reuses_a_name() {
         use std::os::unix::fs::PermissionsExt;
-        let first = create_private_log().await.expect("log");
-        let second = create_private_log().await.expect("log");
+        let log_dir = tempfile::tempdir().expect("log dir");
+        let first = create_private_log_in(log_dir.path()).await.expect("log");
+        let second = create_private_log_in(log_dir.path()).await.expect("log");
         assert_ne!(first, second);
         let mode = std::fs::metadata(&first)
             .expect("metadata")

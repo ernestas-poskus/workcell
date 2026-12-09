@@ -227,17 +227,87 @@ pub fn parse_status(status: &str) -> Vec<RelativePath> {
             let is_rename_or_copy =
                 matches!(bytes[0], b'R' | b'C') || matches!(bytes[1], b'R' | b'C');
             let path = if is_rename_or_copy {
-                path.rsplit(" -> ").next().unwrap_or(path)
+                split_rename_target(path)
             } else {
                 path
             };
-            let unquoted = path
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(path);
+            let unquoted = unquote_git_path(path)?;
             RelativePath::new(unquoted).ok()
         })
         .collect()
+}
+
+/// Extract the destination path from a porcelain v1 rename/copy entry (`old -> new`),
+/// ignoring ` -> ` sequences that occur inside a quoted filename.
+fn split_rename_target(entry: &str) -> &str {
+    let bytes = entry.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_quotes = true;
+            i += 1;
+        } else if entry[i..].starts_with(" -> ") {
+            return &entry[i + 4..];
+        } else {
+            i += 1;
+        }
+    }
+    entry
+}
+
+/// Unquote a Git porcelain v1 C-quoted path (decoding `\\`, `\"`, standard escapes, and `\ooo` octal bytes).
+fn unquote_git_path(raw: &str) -> Option<String> {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Some(raw.to_owned());
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            let esc = *bytes.get(i)?;
+            match esc {
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'v' => out.push(0x0b),
+                b'0'..=b'3' => {
+                    let b1 = *bytes.get(i + 1)?;
+                    let b2 = *bytes.get(i + 2)?;
+                    if !matches!(b1, b'0'..=b'7') || !matches!(b2, b'0'..=b'7') {
+                        return None;
+                    }
+                    let val = ((esc - b'0') << 6) | ((b1 - b'0') << 3) | (b2 - b'0');
+                    out.push(val);
+                    i += 2;
+                }
+                other => out.push(other),
+            }
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -464,5 +534,15 @@ mod tests {
         assert!(!fail.ok);
         assert_eq!(fail.output, "");
         assert_eq!(fail.detail, "exit 7");
+    }
+
+    #[test]
+    fn parse_status_unquotes_git_octal_and_quoted_arrow_renames() {
+        let status = "?? \"caf\\303\\251.txt\"\nR  \"old -> a.txt\" -> \"new -> \\\"b\\\".txt\"\n";
+        let paths: Vec<String> = parse_status(status)
+            .iter()
+            .map(RelativePath::to_string)
+            .collect();
+        assert_eq!(paths, vec!["café.txt", "new -> \"b\".txt"]);
     }
 }
