@@ -94,8 +94,12 @@ pub async fn load(root: &Path, spec: &InstructionSpec) -> Bundle {
 
     for configured in &looked_for {
         if used >= spec.max_bytes.get() {
-            omitted.push(configured.clone());
-            total_truncated = true;
+            if is_readable_inside(root, canonical_root.as_deref(), configured).await {
+                omitted.push(configured.clone());
+                total_truncated = true;
+            } else {
+                missing.push(configured.clone());
+            }
             continue;
         }
         match read_one(root, canonical_root.as_deref(), configured, spec, used).await {
@@ -180,6 +184,29 @@ async fn read_one(
         consumed,
         total_cut,
     ))
+}
+
+/// Whether `configured` resolves to a regular file confined under `canonical_root`.
+async fn is_readable_inside(
+    root: &Path,
+    canonical_root: Option<&Path>,
+    configured: &RelativePath,
+) -> bool {
+    let relative = configured.as_path();
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    let Some(root_canon) = canonical_root else {
+        return false;
+    };
+    let Ok(canonical) = tokio::fs::canonicalize(root.join(relative)).await else {
+        return false;
+    };
+    canonical.starts_with(root_canon) && open_regular(&canonical).await.is_some()
 }
 
 /// Open `path` for reading and confirm, on the open handle, that it is a regular file.
@@ -424,5 +451,16 @@ mod tests {
         assert_eq!(bundle.files[0].body, "a");
         assert!(bundle.files[0].truncated);
         assert!(bundle.total_truncated);
+    }
+
+    #[tokio::test]
+    async fn missing_file_after_budget_is_exhausted_is_missing_not_omitted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), "A.md", "1234");
+        let bundle = load(dir.path(), &spec(&["A.md", "missing.md"], 4, 4)).await;
+        assert_eq!(bundle.files.len(), 1);
+        assert!(bundle.omitted.is_empty(), "{:?}", bundle.omitted);
+        assert_eq!(paths(&bundle.missing), vec!["missing.md"]);
+        assert!(!bundle.total_truncated);
     }
 }

@@ -271,6 +271,12 @@ impl AsRef<Path> for WorktreeRoot {
     }
 }
 
+impl fmt::Display for WorktreeRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.display().fmt(f)
+    }
+}
+
 /// A Git metadata directory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GitDirectory(PathBuf);
@@ -294,6 +300,12 @@ impl AsRef<Path> for GitDirectory {
     }
 }
 
+impl fmt::Display for GitDirectory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.display().fmt(f)
+    }
+}
+
 /// The repository's common Git directory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GitCommonDirectory(PathBuf);
@@ -314,6 +326,12 @@ impl GitCommonDirectory {
 impl AsRef<Path> for GitCommonDirectory {
     fn as_ref(&self) -> &Path {
         self.as_path()
+    }
+}
+
+impl fmt::Display for GitCommonDirectory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.display().fmt(f)
     }
 }
 
@@ -343,6 +361,12 @@ impl LogPath {
 impl AsRef<Path> for LogPath {
     fn as_ref(&self) -> &Path {
         self.as_path()
+    }
+}
+
+impl fmt::Display for LogPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.display().fmt(f)
     }
 }
 
@@ -414,8 +438,12 @@ impl BranchName {
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         reject_control(&value, "branch name")?;
-        // Git refuses a branch that starts with `-` (it would read as an option).
-        if value.starts_with('-') || !git2::Reference::is_valid_name(&format!("refs/heads/{value}"))
+        // Git refuses a branch that starts with `-` (it would read as an option), as well as
+        // `@` and `HEAD`, which are reserved revision names.
+        if value.starts_with('-')
+            || value == "@"
+            || value == "HEAD"
+            || !git2::Reference::is_valid_name(&format!("refs/heads/{value}"))
         {
             return Err(Error::Config {
                 detail: format!("invalid branch name: {value}"),
@@ -466,7 +494,7 @@ impl ReferenceName {
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         reject_control(&value, "reference name")?;
-        if value != "HEAD" && !git2::Reference::is_valid_name(&value) {
+        if value.starts_with('-') || (value != "HEAD" && !git2::Reference::is_valid_name(&value)) {
             return Err(Error::Config {
                 detail: format!("invalid reference name: {value}"),
             });
@@ -1104,8 +1132,8 @@ mod tests {
             assert!(BranchName::new(good).is_ok(), "{good}");
         }
         for bad in [
-            "", "-delete", "a..b", "a b", "a~1", "a^", "a:b", "a?", "a*", "a[", "a\\b", "/a", "a/",
-            "a.lock", "a\nb", "@{1}",
+            "", "-delete", "@", "HEAD", "a..b", "a b", "a~1", "a^", "a:b", "a?", "a*", "a[",
+            "a\\b", "/a", "a/", "a.lock", "a\nb", "@{1}",
         ] {
             assert!(BranchName::new(bad).is_err(), "{bad:?}");
         }
@@ -1132,7 +1160,13 @@ mod tests {
         }
         assert!(ReferenceName::new("HEAD").is_ok());
         assert!(ReferenceName::new("refs/heads/main").is_ok());
-        for bad in ["", "refs/heads/a..b", "refs/heads/a b", "refs/heads/"] {
+        for bad in [
+            "",
+            "-refs/heads/main",
+            "refs/heads/a..b",
+            "refs/heads/a b",
+            "refs/heads/",
+        ] {
             assert!(ReferenceName::new(bad).is_err(), "{bad:?}");
         }
     }
