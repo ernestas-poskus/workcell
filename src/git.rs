@@ -855,6 +855,29 @@ impl Git {
         .await
     }
 
+    /// The untracked, non-ignored paths in the working tree (matching `git ls-files --others --exclude-standard`).
+    pub async fn untracked_paths(&self) -> Result<Vec<RelativePath>> {
+        let root = self.root.clone();
+        self.run(GitOperation::UntrackedPaths, move || {
+            let repo = open(root.as_path())?;
+            let mut options = StatusOptions::new();
+            options
+                .show(git2::StatusShow::Workdir)
+                .include_untracked(true)
+                .recurse_untracked_dirs(true)
+                .include_ignored(false);
+            let statuses = repo
+                .statuses(Some(&mut options))
+                .map_err(|error| git_error(GitOperation::UntrackedPaths, error))?;
+            statuses
+                .iter()
+                .filter(|entry| entry.status().contains(git2::Status::WT_NEW))
+                .map(|entry| RelativePath::new(path_from_bytes(entry.path_bytes())))
+                .collect()
+        })
+        .await
+    }
+
     /// Stage every change in the working tree and commit it on `HEAD`.
     ///
     /// This is the dispatch plane's completion fallback: an agent that edited the worktree but

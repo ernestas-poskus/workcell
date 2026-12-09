@@ -1013,6 +1013,8 @@ pub enum GitOperation {
     Status,
     /// `status` for tracked changes.
     TrackedStatus,
+    /// Untracked non-ignored paths in the working tree.
+    UntrackedPaths,
     /// Commit all changes.
     CommitAll,
     /// Diff.
@@ -1058,6 +1060,7 @@ impl GitOperation {
             Self::BranchDelete => "git branch -D",
             Self::Status => "git status",
             Self::TrackedStatus => "git status --untracked-files=no",
+            Self::UntrackedPaths => "git ls-files --others --exclude-standard",
             Self::CommitAll => "git commit",
             Self::Diff => "git diff",
             Self::ChangedFilesBetween => "git diff --name-only",

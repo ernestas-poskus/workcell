@@ -1100,3 +1100,27 @@ async fn diff_truncation_does_not_emit_replacement_char_on_multibyte_utf8() {
         truncated.patch
     );
 }
+
+#[tokio::test]
+async fn untracked_paths_lists_only_non_ignored_untracked_files() {
+    let (_dir, root) = repo();
+    let git = runner(&root);
+    std::fs::write(root.join(".gitignore"), "ignored.txt\n").expect("gitignore");
+    std::fs::write(root.join("README.md"), "modified tracked\n").expect("modify tracked");
+    std::fs::write(root.join("ignored.txt"), "skip me\n").expect("ignored");
+    std::fs::write(root.join("loose.txt"), "untracked\n").expect("loose");
+    std::fs::create_dir_all(root.join("nested")).expect("mkdir");
+    std::fs::write(root.join("nested/file.txt"), "nested untracked\n").expect("nested");
+
+    let paths = git.untracked_paths().await.expect("untracked_paths");
+
+    assert_eq!(
+        paths,
+        vec![
+            relative(".gitignore"),
+            relative("loose.txt"),
+            relative("nested/file.txt"),
+        ],
+        "untracked_paths must include nested untracked files and exclude tracked and ignored files"
+    );
+}
