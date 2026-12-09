@@ -425,9 +425,12 @@ impl Git {
                         "an exec operation in the rebase plan is not supported",
                     ));
                 }
-                rebase
-                    .commit(None, &signature, None)
-                    .map_err(|error| git_error(GitOperation::Rebase, error))?;
+                match rebase.commit(None, &signature, None) {
+                    Ok(_) => {}
+                    // A patch already applied onto `onto` becomes empty; skip it as `git rebase` does.
+                    Err(error) if error.code() == ErrorCode::Applied => {}
+                    Err(error) => return Err(git_error(GitOperation::Rebase, error)),
+                }
             }
             rebase
                 .finish(Some(&signature))
@@ -884,12 +887,13 @@ impl Git {
                 .find_tree(tree_id)
                 .map_err(|error| git_error(GitOperation::CommitAll, error))?;
             let parent = head_commit(&repo)?;
-            let signature = committer_signature(&repo, &env)?;
+            let author = author_signature(&repo, &env)?;
+            let committer = committer_signature(&repo, &env)?;
             let oid = repo
                 .commit(
                     Some("HEAD"),
-                    &signature,
-                    &signature,
+                    &author,
+                    &committer,
                     &message,
                     &tree,
                     &[&parent],
@@ -966,13 +970,9 @@ impl Git {
             }
             let mut changed_files = Vec::new();
             for delta in diff.deltas() {
-                let file = delta.new_file();
-                let Some(path) = file.path_bytes() else {
+                let Some(path) = delta_path_bytes(&delta) else {
                     continue;
                 };
-                if path.is_empty() {
-                    continue;
-                }
                 changed_files.push(RelativePath::new(path_from_bytes(path))?);
             }
             let base = typed_commit_id(base_commit.id())?;
@@ -1021,13 +1021,9 @@ impl Git {
                 .map_err(|error| git_error(GitOperation::ChangedFilesBetween, error))?;
             let mut paths = Vec::new();
             for delta in diff.deltas() {
-                let file = delta.new_file();
-                let Some(path) = file.path_bytes() else {
+                let Some(path) = delta_path_bytes(&delta) else {
                     continue;
                 };
-                if path.is_empty() {
-                    continue;
-                }
                 paths.push(RelativePath::new(path_from_bytes(path))?);
             }
             paths.sort_unstable();
@@ -1282,7 +1278,14 @@ fn points_into(dot_git: &Path, common: &Path) -> bool {
 /// regular file; a missing file reads as empty.
 fn read_bounded_config(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read as _;
-    let file = match std::fs::File::open(path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(crate::sys::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(Error::io(&path.display().to_string(), error)),
@@ -1410,6 +1413,16 @@ fn fast_forward_to(repo: &Repository, target: &git2::Commit<'_>, reference: &str
         .map_err(|error| git_error(GitOperation::MergeFfOnly, error))
 }
 
+/// The author signature from `GIT_AUTHOR_*`, falling back to [`committer_signature`].
+fn author_signature(repo: &Repository, env: &Env) -> Result<Signature<'static>> {
+    if let (Some(name), Some(email)) = (env.get("GIT_AUTHOR_NAME"), env.get("GIT_AUTHOR_EMAIL")) {
+        Signature::now(name.as_str(), email.as_str())
+            .map_err(|error| git_error(GitOperation::Other("git signature"), error))
+    } else {
+        committer_signature(repo, env)
+    }
+}
+
 /// The committer signature from the supplied environment, then the repository config.
 fn committer_signature(repo: &Repository, env: &Env) -> Result<Signature<'static>> {
     if let (Some(name), Some(email)) = (
@@ -1422,6 +1435,20 @@ fn committer_signature(repo: &Repository, env: &Env) -> Result<Signature<'static
         repo.signature()
             .map_err(|error| git_error(GitOperation::Other("git signature"), error))
     }
+}
+
+/// The path of a diff delta, preferring the new side and falling back to the old side.
+fn delta_path_bytes<'a>(delta: &'a git2::DiffDelta<'a>) -> Option<&'a [u8]> {
+    delta
+        .new_file()
+        .path_bytes()
+        .filter(|path| !path.is_empty())
+        .or_else(|| {
+            delta
+                .old_file()
+                .path_bytes()
+                .filter(|path| !path.is_empty())
+        })
 }
 
 /// The expected old target of a compare-and-swap update, where an all-zero id means "absent".

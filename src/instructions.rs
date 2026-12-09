@@ -146,11 +146,7 @@ async fn read_one(
     if !canonical.starts_with(root) {
         return Err(());
     }
-    let metadata = tokio::fs::metadata(&canonical).await.map_err(|_| ())?;
-    if !metadata.is_file() {
-        return Err(());
-    }
-
+    let (file, metadata) = open_regular(&canonical).await.ok_or(())?;
     let original_bytes = metadata.len();
     let max_bytes = spec.max_bytes.get();
     let max_file_bytes = spec.max_file_bytes.get();
@@ -160,7 +156,6 @@ async fn read_one(
     }
     let cap = max_file_bytes.min(remaining);
     let mut raw = Vec::new();
-    let file = open_regular(&canonical).await.ok_or(())?;
     file.take(cap.saturating_add(1) as u64)
         .read_to_end(&mut raw)
         .await
@@ -169,10 +164,10 @@ async fn read_one(
     let lossy = String::from_utf8_lossy(&raw);
     let (text, cut_at_boundary) = truncate_bytes(&lossy, cap);
     let consumed = text.len();
-    let truncated = !read_all || cut_at_boundary || (original_bytes as usize) > consumed;
+    let truncated = !read_all || cut_at_boundary || original_bytes > consumed as u64;
     // The total cap is the limiting factor only when it is below the per-file cap (otherwise the
     // per-file cap would have shortened the file anyway).
-    let total_cut = (original_bytes as usize) > remaining && remaining < max_file_bytes;
+    let total_cut = original_bytes > remaining as u64 && remaining < max_file_bytes;
 
     Ok((
         InstructionFile {
@@ -192,14 +187,14 @@ async fn read_one(
 /// FIFO swapped in afterwards would block a plain `open` forever, and a symlink swapped in would
 /// be followed. A non-blocking open returns at once for a FIFO (the handle is then refused), and
 /// `O_NOFOLLOW` refuses a final-component symlink.
-async fn open_regular(path: &Path) -> Option<tokio::fs::File> {
+async fn open_regular(path: &Path) -> Option<(tokio::fs::File, std::fs::Metadata)> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(crate::sys::O_NONBLOCK | crate::sys::O_NOFOLLOW);
     let file = options.open(path).await.ok()?;
     let metadata = file.metadata().await.ok()?;
-    metadata.is_file().then_some(file)
+    metadata.is_file().then_some((file, metadata))
 }
 
 /// Truncate a UTF-8 string to at most `max` bytes without splitting a character.

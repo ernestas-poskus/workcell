@@ -138,23 +138,27 @@ pub async fn run_command(
         }
     };
     check.duration_ms = DurationMillis::from_duration(started.elapsed());
+    let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
+    check.output = tail_bounded(&combined, output_tail.get());
     if outcome.timed_out {
         check.timed_out = true;
-        check.detail = format!("timed out after {}s", timeout.as_duration().as_secs());
+        let duration = timeout.as_duration();
+        check.detail = if duration.as_secs() == 0 && duration.as_millis() > 0 {
+            format!("timed out after {}ms", duration.as_millis())
+        } else {
+            format!("timed out after {}s", duration.as_secs())
+        };
         return check;
     }
     check.exit = outcome.exit_code;
     check.ok = outcome.exit_code == Some(ExitCode::new(0));
-    let stderr = &outcome.stderr;
-    let stdout = &outcome.stdout;
-    check.output = tail_bounded(&format!("{stdout}\n{stderr}"), output_tail.get());
     check.detail = if check.ok {
         "exit 0".to_owned()
     } else {
         let code = check
             .exit
             .map_or_else(|| "signal".to_owned(), |code| code.to_string());
-        let tail = tail_characters(&format!("{stdout}\n{stderr}"), output_tail.get());
+        let tail = tail_characters(&combined, output_tail.get());
         format!("exit {code}\n{tail}")
     };
     check
@@ -173,15 +177,15 @@ pub fn tail_bounded(text: &str, max: usize) -> String {
 /// The last at most `max` characters, trimmed at both ends.
 #[must_use]
 pub fn tail_characters(text: &str, max: usize) -> String {
-    let characters: Vec<char> = text.chars().collect();
-    if characters.len() <= max {
-        return text.trim_end().to_owned();
+    if max == 0 {
+        return String::new();
     }
-    characters[characters.len() - max..]
-        .iter()
-        .collect::<String>()
-        .trim_start()
-        .to_owned()
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(max - 1)
+        .map_or(0, |(index, _)| index);
+    text[start..].trim().to_owned()
 }
 
 /// The changed paths in a porcelain v1 status.
@@ -194,10 +198,19 @@ pub fn tail_characters(text: &str, max: usize) -> String {
 pub fn parse_status(status: &str) -> Vec<RelativePath> {
     status
         .lines()
-        .filter(|line| line.len() > 3)
         .filter_map(|line| {
-            let path = &line[3..];
-            let path = path.rsplit(" -> ").next().unwrap_or(path);
+            let bytes = line.as_bytes();
+            if bytes.len() <= 3 || bytes[2] != b' ' {
+                return None;
+            }
+            let path = line.get(3..)?;
+            let is_rename_or_copy =
+                matches!(bytes[0], b'R' | b'C') || matches!(bytes[1], b'R' | b'C');
+            let path = if is_rename_or_copy {
+                path.rsplit(" -> ").next().unwrap_or(path)
+            } else {
+                path
+            };
             RelativePath::new(path.trim_matches('"')).ok()
         })
         .collect()
@@ -383,5 +396,37 @@ mod tests {
     fn tails_of_zero_keep_nothing() {
         assert_eq!(tail_bounded("abc", 0), "");
         assert_eq!(tail_characters("abc", 0), "");
+    }
+
+    #[test]
+    fn tail_characters_trims_both_ends_for_short_and_long_text() {
+        assert_eq!(tail_characters("  short\n", 100), "short");
+        assert_eq!(tail_characters("prefix  tail\n\n", 8), "tail");
+    }
+
+    #[test]
+    fn parse_status_handles_multibyte_malformed_lines_and_arrow_filenames() {
+        // Multi-byte UTF-8 across byte index 3 must not panic.
+        assert_eq!(parse_status("🦀a\néabc\n"), Vec::<RelativePath>::new());
+        // A regular file containing ` -> ` is not treated as a rename.
+        let status = "?? a -> b.txt\nC  src.rs -> dst.rs\n";
+        let paths: Vec<String> = parse_status(status)
+            .iter()
+            .map(RelativePath::to_string)
+            .collect();
+        assert_eq!(paths, vec!["a -> b.txt", "dst.rs"]);
+    }
+
+    #[test]
+    fn a_timed_out_command_keeps_captured_output_and_reports_subsecond_timeout() {
+        let check = run(
+            &["/bin/sh", "-c", "echo before-timeout; /bin/sleep 30"],
+            500,
+            1024,
+        );
+        assert!(!check.ok);
+        assert!(check.timed_out);
+        assert_eq!(check.detail, "timed out after 500ms");
+        assert!(check.output.contains("before-timeout"), "{}", check.output);
     }
 }

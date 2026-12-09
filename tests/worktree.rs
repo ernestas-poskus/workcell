@@ -765,3 +765,48 @@ async fn a_conflicting_branch_is_aborted_and_leaves_the_base_and_branch_untouche
         "the aborted rebase must restore the branch head"
     );
 }
+
+#[tokio::test]
+async fn land_refuses_when_integration_checkout_is_on_another_branch_or_dirty() {
+    let (_dir, root, _remote) = repo();
+    let spec = spec(&root);
+    let tree = spec
+        .prepare_with("feature", &PrepareOptions::local())
+        .await
+        .expect("prepare");
+    support::commit_file(&worktree_dir(&tree), "feature.txt", "f", "add feature");
+
+    // Wrong branch checked out in the integration root.
+    support::checkout_new(&root, "other");
+    let err = spec.land(&tree).await.expect_err("wrong branch");
+    assert!(matches!(err, Error::Git { .. }), "{err}");
+    assert!(!root.join("feature.txt").exists());
+    support::checkout(&root, "main");
+
+    // Tracked modification in the integration root must not be clobbered by hard reset.
+    std::fs::write(root.join(".gitignore"), "local edit\n").expect("edit");
+    let err = spec.land(&tree).await.expect_err("dirty root");
+    assert!(matches!(err, Error::Path { .. }), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(root.join(".gitignore")).expect("read"),
+        "local edit\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_symlink_at_the_worktree_path_is_refused() {
+    let (_dir, root) = local_repo();
+    std::fs::create_dir_all(root.join(".worktrees")).expect("mkdir");
+    std::os::unix::fs::symlink(
+        root.join("does-not-exist"),
+        root.join(".worktrees/dangling"),
+    )
+    .expect("symlink");
+
+    let err = local_spec(&root)
+        .prepare_with("dangling", &PrepareOptions::local())
+        .await
+        .expect_err("dangling symlink must be refused");
+    assert!(matches!(err, Error::Path { .. }), "{err}");
+}

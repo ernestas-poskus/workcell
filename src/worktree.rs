@@ -273,7 +273,7 @@ impl RepoSpec {
                 detail: format!("worktree collision: branch `{branch_name}` already exists"),
             });
         }
-        if path.as_path().exists() {
+        if tokio::fs::symlink_metadata(path.as_path()).await.is_ok() {
             return Err(Error::Path {
                 detail: format!(
                     "worktree collision: path {} already exists",
@@ -322,12 +322,16 @@ impl RepoSpec {
                 ),
             });
         }
-        tokio::fs::create_dir_all(&run_ref_dir)
-            .await
-            .map_err(|error| Error::io(&run_ref_dir.display().to_string(), error))?;
-        tokio::fs::create_dir_all(&run_reflog_dir)
-            .await
-            .map_err(|error| Error::io(&run_reflog_dir.display().to_string(), error))?;
+        if let Err(error) = tokio::fs::create_dir_all(&run_ref_dir).await {
+            let _ = git.worktree_remove(&worktree.path).await;
+            let _ = git.branch_delete(&worktree.branch).await;
+            return Err(Error::io(&run_ref_dir.display().to_string(), error));
+        }
+        if let Err(error) = tokio::fs::create_dir_all(&run_reflog_dir).await {
+            let _ = git.worktree_remove(&worktree.path).await;
+            let _ = git.branch_delete(&worktree.branch).await;
+            return Err(Error::io(&run_reflog_dir.display().to_string(), error));
+        }
         Ok(worktree)
     }
 
@@ -442,7 +446,7 @@ impl RepoSpec {
     /// As [`RepoSpec::remove_checked`].
     pub async fn remove_path(&self, path: &WorktreePath, branch: &BranchName) -> Result<Removal> {
         let git = self.git();
-        let worktree_removed = path.as_path().exists();
+        let worktree_removed = tokio::fs::symlink_metadata(path.as_path()).await.is_ok();
         git.worktree_remove(path).await?;
         let reference = ReferenceName::new(format!("refs/heads/{}", branch.as_str()))?;
         let branch_deleted = git.show_ref(&reference).await?;
@@ -468,6 +472,32 @@ impl RepoSpec {
     /// A Git failure other than a rebase conflict, such as an unreadable repository or a base
     /// that moved while the fast-forward ran.
     pub async fn land(&self, worktree: &Worktree) -> Result<Landing> {
+        let root_git = self.git();
+        let current = root_git.branch_name().await?.ok_or_else(|| {
+            Error::git(
+                "git rev-parse --abbrev-ref HEAD",
+                "the integration checkout is not on a branch",
+            )
+        })?;
+        if current != self.base_branch {
+            return Err(Error::git(
+                "git symbolic-ref --short HEAD",
+                format!(
+                    "the integration checkout is on `{current}`, not `{}`",
+                    self.base_branch
+                ),
+            ));
+        }
+        let tracked = root_git.tracked_status().await?;
+        if !tracked.is_empty() {
+            let changed: Vec<String> = tracked.iter().take(8).map(ToString::to_string).collect();
+            return Err(Error::Path {
+                detail: format!(
+                    "the integration checkout has tracked changes: {}",
+                    changed.join(", ")
+                ),
+            });
+        }
         let inside = Git::new(RepoRoot::new(worktree.path.as_path())?).with_env(self.env.clone());
         let base = Revision::new(format!("refs/heads/{}", self.base_branch.as_str()))?;
         if let Err(error) = inside.rebase(&base).await {
@@ -479,7 +509,7 @@ impl RepoSpec {
             return Ok(Landing::Conflict { paths });
         }
         let head = inside.rev_parse(&Revision::new("HEAD")?).await?;
-        self.git().merge_ff_only_to(&head).await?;
+        root_git.merge_ff_only_to(&head).await?;
         Ok(Landing::Landed { head })
     }
 

@@ -71,6 +71,7 @@ pub struct ProcessSpec {
 /// As [`run`]: a missing binary, an unusable log target, or a process that cannot be spawned.
 pub async fn capture(argv: Argv, cwd: AbsolutePath, env: Env, timeout: Timeout) -> Result<Outcome> {
     let log_path = create_private_log().await?;
+    let mut guard = TempFileGuard::new(log_path.clone());
     let spec = ProcessSpec {
         argv,
         cwd,
@@ -78,11 +79,35 @@ pub async fn capture(argv: Argv, cwd: AbsolutePath, env: Env, timeout: Timeout) 
         log_path: LogPath::new(log_path.clone())?,
     };
     let result = run(spec, timeout).await;
-    // Removed on every path, a failed spawn included: the file can hold the child's output.
+    // Removed on every path, a failed spawn or cancellation included: the file can hold output.
+    guard.disarm();
     let _ = tokio::fs::remove_file(&log_path).await;
     let mut outcome = result?;
     outcome.log_path = None;
     Ok(outcome)
+}
+
+/// Removes a temporary file if the enclosing future is dropped before normal async cleanup runs.
+struct TempFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Create a fresh, owner-only file in the platform temp directory for a throwaway log.
@@ -284,13 +309,30 @@ async fn run_with_stall_on(
     let mut options = tokio::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
-    options.mode(0o600).custom_flags(crate::sys::O_NOFOLLOW);
-    let log = options
+    options
+        .mode(0o600)
+        .custom_flags(crate::sys::O_NOFOLLOW | crate::sys::O_NONBLOCK);
+    let log_file = options
         .open(spec.log_path.as_path())
         .await
         .map_err(|error| Error::io(&spec.log_path.as_path().display().to_string(), error))?;
-    let log = Arc::new(Mutex::new(log));
-    let log_written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let log_meta = log_file
+        .metadata()
+        .await
+        .map_err(|error| Error::io(&spec.log_path.as_path().display().to_string(), error))?;
+    if !log_meta.is_file() {
+        return Err(Error::Path {
+            detail: format!(
+                "log path `{}` is not a regular file",
+                spec.log_path.as_path().display()
+            ),
+        });
+    }
+    let log = Arc::new(Mutex::new(LogWriter {
+        file: log_file,
+        written: 0,
+    }));
+    let log_capped = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let mut command = Command::new(program.as_str());
     command
@@ -326,13 +368,15 @@ async fn run_with_stall_on(
     if let (Some(on_spawn), Some(pid)) = (on_spawn, child.id()) {
         on_spawn(ProcessId::new(pid));
     }
-    if let (Some(input), Some(mut child_stdin)) = (stdin, child.stdin.take()) {
-        tokio::spawn(async move {
+    let stdin_task = if let (Some(input), Some(mut child_stdin)) = (stdin, child.stdin.take()) {
+        Some(tokio::spawn(async move {
             use tokio::io::AsyncWriteExt as _;
             let _ = child_stdin.write_all(&input).await;
             let _ = child_stdin.shutdown().await;
-        });
-    }
+        }))
+    } else {
+        None
+    };
     // The group leader's pid is captured now: after a normal exit `child.id()` is gone, but a
     // background child the agent left behind still belongs to this group and must not outlive the
     // run (it could rewrite the checkout after the caller's guard ran). A `setsid` grandchild is
@@ -345,14 +389,14 @@ async fn run_with_stall_on(
     let stdout_pump = stdout.map(|stream| {
         let log = Arc::clone(&log);
         let clock = Arc::clone(&clock);
-        let log_written = Arc::clone(&log_written);
-        tokio::spawn(pump(stream, log, activity.clone(), clock, log_written))
+        let log_capped = Arc::clone(&log_capped);
+        tokio::spawn(pump(stream, log, activity.clone(), clock, log_capped))
     });
     let stderr_pump = stderr.map(|stream| {
         let log = Arc::clone(&log);
         let clock = Arc::clone(&clock);
-        let log_written = Arc::clone(&log_written);
-        tokio::spawn(pump(stream, log, activity.clone(), clock, log_written))
+        let log_capped = Arc::clone(&log_capped);
+        tokio::spawn(pump(stream, log, activity.clone(), clock, log_capped))
     });
 
     let finish = tokio::select! {
@@ -393,10 +437,13 @@ async fn run_with_stall_on(
             (None, false, true)
         }
     };
+    if let Some(task) = stdin_task {
+        task.abort();
+    }
     let stdout = collect(stdout_pump).await;
     let stderr = collect(stderr_pump).await;
-    if let Ok(mut file) = log.try_lock() {
-        let _ = file.flush().await;
+    if let Ok(mut writer) = log.try_lock() {
+        let _ = writer.file.flush().await;
     }
 
     Ok(Outcome {
@@ -447,13 +494,19 @@ async fn stalled(
     }
 }
 
+/// Log file state protected by one mutex so truncation and marker writes stay strictly ordered.
+struct LogWriter {
+    file: tokio::fs::File,
+    written: u64,
+}
+
 /// Pump one stream into the log and a bounded memory buffer.
 async fn pump(
     mut stream: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-    log: Arc<Mutex<tokio::fs::File>>,
+    log: Arc<Mutex<LogWriter>>,
     activity: watch::Sender<tokio::time::Instant>,
     clock: Arc<dyn StallClock>,
-    log_written: Arc<std::sync::atomic::AtomicU64>,
+    log_capped: Arc<std::sync::atomic::AtomicBool>,
 ) -> Vec<u8> {
     let mut captured = Vec::new();
     let mut buffer = [0u8; 8 * 1024];
@@ -463,17 +516,21 @@ async fn pump(
             Ok(read) => read,
         };
         activity.send_replace(clock.now());
-        {
-            let prior = log_written.fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
-            if prior < MAX_LOG_BYTES {
-                let take = (read as u64).min(MAX_LOG_BYTES - prior) as usize;
-                let mut file = log.lock().await;
-                let _ = file.write_all(&buffer[..take]).await;
-                if prior + take as u64 >= MAX_LOG_BYTES {
-                    let _ = file
+        if !log_capped.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut writer = log.lock().await;
+            if writer.written < MAX_LOG_BYTES {
+                let take = (read as u64).min(MAX_LOG_BYTES - writer.written) as usize;
+                let _ = writer.file.write_all(&buffer[..take]).await;
+                writer.written = writer.written.saturating_add(take as u64);
+                if writer.written >= MAX_LOG_BYTES {
+                    log_capped.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = writer
+                        .file
                         .write_all(b"\n[workcell] log truncated at its size cap\n")
                         .await;
                 }
+            } else {
+                log_capped.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if captured.len() < CAPTURE_MAX_BYTES {
@@ -488,16 +545,19 @@ async fn pump(
 ///
 /// A pump ends when its pipe's write end closes. After a timeout kill that holds unless every
 /// process holding the pipe died with the group; a grandchild that escaped the group (a
-/// daemonising tool) would keep it open, so the wait is bounded and the task abandoned rather
+/// daemonising tool) would keep it open, so the wait is bounded and the task aborted rather
 /// than allowed to hold the run open past its own deadline.
 async fn collect(handle: Option<tokio::task::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    let Some(handle) = handle else {
+    let Some(mut handle) = handle else {
         return Vec::new();
     };
-    match tokio::time::timeout(Duration::from_secs(2), handle).await {
+    match tokio::time::timeout(Duration::from_secs(2), &mut handle).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(_)) => Vec::new(),
-        Err(_) => Vec::new(),
+        Err(_) => {
+            handle.abort();
+            Vec::new()
+        }
     }
 }
 
@@ -540,14 +600,20 @@ async fn terminate(child: &mut Child, program: &str, group: Option<u32>) {
         () = &mut grace => false,
     };
     if exited {
-        // A surviving group needs the remainder of the grace period.
+        // A surviving group gets up to the remainder of the grace period, polled so a group that
+        // finishes exiting on SIGTERM does not stall the caller for the full KILL_GRACE window.
         let Some(pid) = pid else {
             return;
         };
-        if !group_alive(pid).await {
-            return;
+        loop {
+            if !group_alive(pid).await {
+                return;
+            }
+            tokio::select! {
+                () = &mut grace => break,
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
         }
-        grace.await;
         if !group_alive(pid).await {
             return;
         }
@@ -889,6 +955,31 @@ mod tests {
             "the cap is marked so a reader knows why the log ends"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_child_that_exits_on_sigterm_does_not_wait_full_kill_grace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let started = Instant::now();
+        let outcome = run(
+            ProcessSpec {
+                argv: Argv::new(["/bin/sh", "-c", "/bin/sleep 30 >/dev/null 2>&1 & exit 0"])
+                    .expect("argv"),
+                cwd: AbsolutePath::new(dir.path()).expect("cwd"),
+                env: Env::empty(),
+                log_path: LogPath::new(dir.path().join("run.log")).expect("log path"),
+            },
+            Timeout::new(Duration::from_secs(15)),
+        )
+        .await
+        .expect("run");
+        assert!(outcome.succeeded(), "{outcome:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "reaping a group that exits on SIGTERM must not stall for KILL_GRACE: {:?}",
+            started.elapsed()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -970,6 +1061,25 @@ mod log_file_tests {
         assert!(leaked.is_empty(), "capture leaked {leaked:?}");
     }
 
+    #[tokio::test]
+    async fn capture_removes_its_log_when_cancelled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = capture_logs();
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(100),
+            capture(
+                Argv::new(["/bin/sleep", "30"]).expect("argv"),
+                AbsolutePath::new(dir.path()).expect("cwd"),
+                Env::empty(),
+                Timeout::new(Duration::from_secs(30)),
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err(), "outer timeout must cancel capture");
+        let leaked: Vec<_> = capture_logs().difference(&before).cloned().collect();
+        assert!(leaked.is_empty(), "cancelled capture leaked {leaked:?}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_capture_log_is_private_and_never_reuses_a_name() {
@@ -1039,6 +1149,37 @@ mod log_symlink_tests {
         assert_eq!(
             std::fs::read_to_string(&victim).expect("read"),
             "original\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_at_the_log_path_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("run.log");
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(
+                ProcessSpec {
+                    argv: Argv::new(["/bin/sh", "-c", "echo hi"]).expect("argv"),
+                    cwd: AbsolutePath::new(dir.path()).expect("cwd"),
+                    env: Env::empty(),
+                    log_path: LogPath::new(fifo).expect("log path"),
+                },
+                Timeout::new(Duration::from_secs(5)),
+            ),
+        )
+        .await
+        .expect("opening a FIFO log must not block")
+        .expect_err("a FIFO log must be refused");
+        assert!(
+            matches!(error, Error::Io { .. } | Error::Path { .. }),
+            "{error}"
         );
     }
 }

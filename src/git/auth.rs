@@ -157,9 +157,11 @@ fn https(
     let mut user = username.map(str::to_owned);
     let mut password = None;
     // The URL keeps userinfo percent-encoded; the server and a helper expect the decoded text.
-    if !parsed.username().is_empty() && parsed.password().is_some() {
+    if !parsed.username().is_empty() {
         user = Some(percent_decode(parsed.username())?);
-        password = Some(percent_decode(parsed.password().unwrap_or_default())?);
+        if let Some(raw_password) = parsed.password() {
+            password = Some(percent_decode(raw_password)?);
+        }
     }
     if let (Some(user), Some(password)) = (user.clone(), password) {
         return Some((user, password));
@@ -214,11 +216,11 @@ fn helper_request(parsed: &Url, username: Option<&str>, use_path: bool) -> Optio
     if let Some(username) = username {
         request.push_str(&format!("username={username}\n"));
     }
-    // A field carrying a newline or NUL would let the URL inject its own `host=` line and ask a
+    // A field carrying a line break or NUL would let the URL inject its own `host=` line and ask a
     // helper for another host's credentials (git refuses the same input, CVE-2020-5260).
-    if host.contains(['\n', '\0'])
-        || username.is_some_and(|username| username.contains(['\n', '\0']))
-        || parsed.path().contains(['\n', '\0'])
+    if host.contains(['\n', '\r', '\0'])
+        || username.is_some_and(|username| username.contains(['\n', '\r', '\0']))
+        || parsed.path().contains(['\n', '\r', '\0'])
     {
         return None;
     }
@@ -382,10 +384,17 @@ fn run_helper(
             .read_to_end(&mut output);
         let _ = sender.send(read.map(|_| output));
     });
-    let written = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(request.as_bytes()).is_ok());
+    // A helper that already knows the answer (e.g. a static token) may exit without reading stdin,
+    // causing `BrokenPipe`; Git treats that as normal as long as the helper exits cleanly.
+    let written =
+        child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| match stdin.write_all(request.as_bytes()) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => true,
+                Err(_) => false,
+            });
     let exited = written && wait_until(&mut child, deadline);
     if !exited {
         kill_helper(&mut child);
@@ -641,6 +650,7 @@ mod tests {
     fn a_request_field_with_a_newline_is_refused() {
         let parsed = Url::parse("https://example.com/repo.git").expect("url");
         assert!(helper_request(&parsed, Some("user\nhost=attacker.test"), false).is_none());
+        assert!(helper_request(&parsed, Some("user\rhost=attacker.test"), false).is_none());
         assert!(helper_request(&parsed, Some("user\0"), false).is_none());
         let request = helper_request(&parsed, Some("user"), false).expect("request");
         assert!(
@@ -768,6 +778,25 @@ mod tests {
         assert_eq!(
             with_path,
             "protocol=https\nhost=example.com\npath=acme/repo.git\n\n"
+        );
+    }
+
+    #[test]
+    fn a_helper_that_exits_without_reading_stdin_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = script(
+            dir.path(),
+            "#!/bin/sh\nprintf 'username=u\\npassword=p\\n'\nexit 0\n",
+        );
+        let helper = format!("!{}", path.display());
+        // Larger than a typical OS pipe buffer so write_all hits BrokenPipe when the helper exits.
+        let large_request = format!(
+            "protocol=https\nhost=example.com\npath={}\n\n",
+            "a".repeat(256 * 1024)
+        );
+        assert_eq!(
+            run_helper(&BTreeMap::new(), dir.path(), &helper, &large_request),
+            Some(("u".to_owned(), "p".to_owned()))
         );
     }
 }

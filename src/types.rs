@@ -52,12 +52,21 @@ path_newtype!(
 );
 path_newtype!(AbsolutePath, "An absolute filesystem path.");
 
+fn reject_nul_path(path: &Path, what: &str) -> Result<()> {
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(Error::Path {
+            detail: format!("{what} contains NUL: {}", path.display()),
+        });
+    }
+    Ok(())
+}
+
 impl RepoRoot {
     /// Wrap a repository root.
     ///
     /// # Errors
     ///
-    /// An empty path is refused.
+    /// An empty path or a path containing NUL is refused.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         if path.as_os_str().is_empty() {
@@ -65,6 +74,7 @@ impl RepoRoot {
                 detail: "repository root is empty".to_owned(),
             });
         }
+        reject_nul_path(&path, "repository root")?;
         Ok(Self(path))
     }
 }
@@ -74,7 +84,7 @@ impl AbsolutePath {
     ///
     /// # Errors
     ///
-    /// Relative or empty paths are refused.
+    /// Relative, empty, or NUL-containing paths are refused.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         if !path.is_absolute() {
@@ -82,6 +92,7 @@ impl AbsolutePath {
                 detail: format!("path is not absolute: {}", path.display()),
             });
         }
+        reject_nul_path(&path, "path")?;
         Ok(Self(path))
     }
 }
@@ -119,12 +130,24 @@ impl RelativePath {
             .as_encoded_bytes()
             .split(|byte| *byte == b'/')
             .any(|segment| segment == b"." || segment == b"..");
+        if dot_segment {
+            return Err(Error::Path {
+                detail: format!("unsafe relative path: {}", path.display()),
+            });
+        }
+        let mut has_normal = false;
         for component in path.components() {
-            if dot_segment || !matches!(component, Component::Normal(_)) {
+            if !matches!(component, Component::Normal(_)) {
                 return Err(Error::Path {
                     detail: format!("unsafe relative path: {}", path.display()),
                 });
             }
+            has_normal = true;
+        }
+        if !has_normal {
+            return Err(Error::Path {
+                detail: format!("unsafe relative path: {}", path.display()),
+            });
         }
         Ok(Self(path))
     }
@@ -167,6 +190,7 @@ impl WorktreePath {
                 detail: format!("worktree path is not absolute: {}", path.display()),
             });
         }
+        reject_nul_path(&path, "worktree path")?;
         if path
             .components()
             .any(|component| matches!(component, Component::ParentDir))
@@ -216,6 +240,7 @@ impl WorktreeRoot {
                 detail: "worktree root is empty".to_owned(),
             });
         }
+        reject_nul_path(&path, "worktree root")?;
         if path
             .components()
             .any(|component| matches!(component, Component::ParentDir))
@@ -406,7 +431,10 @@ impl BranchPrefix {
         let value = value.into();
         reject_control(&value, "branch prefix")?;
         let trimmed = value.trim_end_matches('/');
-        if trimmed.is_empty() || trimmed.contains("..") || trimmed.starts_with('-') {
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || !git2::Reference::is_valid_name(&format!("refs/heads/{trimmed}/head"))
+        {
             return Err(Error::Config {
                 detail: format!("invalid branch prefix: {value}"),
             });
@@ -490,7 +518,7 @@ impl WorktreeName {
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         reject_control(&value, "worktree name")?;
-        if value.contains('/') || value == "." || value == ".." {
+        if value.contains('/') || value.contains('\\') || value == "." || value == ".." {
             return Err(Error::Config {
                 detail: format!("invalid worktree name: {value}"),
             });
@@ -618,6 +646,12 @@ impl EnvName {
     }
 }
 
+impl std::borrow::Borrow<str> for EnvName {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl fmt::Display for EnvName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -689,9 +723,7 @@ impl Env {
     /// Look up one variable by its raw name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&EnvValue> {
-        self.0
-            .iter()
-            .find_map(|(candidate, value)| (candidate.as_str() == name).then_some(value))
+        self.0.get(name)
     }
 
     /// Insert a validated entry.
@@ -1038,12 +1070,17 @@ mod tests {
         assert!(AbsolutePath::new("/tmp").is_ok());
         assert!(AbsolutePath::new("tmp").is_err());
         assert!(AbsolutePath::new("").is_err());
+        assert!(AbsolutePath::new("/tmp/a\0b").is_err());
         assert!(WorktreePath::new("/w/tree").is_ok());
         assert!(WorktreePath::new("w/tree").is_err());
         assert!(WorktreePath::new("/w/../etc").is_err());
+        assert!(WorktreePath::new("/w/a\0b").is_err());
         assert!(LogPath::new("relative.log").is_err());
+        assert!(LogPath::new("/tmp/a\0.log").is_err());
         assert!(GitDirectory::new("relative").is_err());
         assert!(GitCommonDirectory::new("relative").is_err());
+        assert!(RepoRoot::new("a\0b").is_err());
+        assert!(WorktreeRoot::new("a\0b").is_err());
     }
 
     #[test]
@@ -1076,7 +1113,7 @@ mod tests {
             BranchPrefix::new("work//").expect("prefix").as_str(),
             "work"
         );
-        for bad in ["", "/", "a..b", "-x", "a\tb"] {
+        for bad in ["", "/", "a..b", "-x", "a\tb", "a b", "/a", "a~1", "a//b"] {
             assert!(BranchPrefix::new(bad).is_err(), "{bad:?}");
         }
     }
@@ -1127,7 +1164,7 @@ mod tests {
     #[test]
     fn a_worktree_name_is_one_component() {
         assert!(WorktreeName::new("task-1").is_ok());
-        for bad in ["", ".", "..", "a/b", "a\0"] {
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\0"] {
             assert!(WorktreeName::new(bad).is_err(), "{bad:?}");
         }
         assert!(CheckId::new("lint").is_ok());

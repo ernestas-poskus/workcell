@@ -91,13 +91,10 @@ pub fn under_root(root: &Path, configured_root: &Path, path: &Path) -> bool {
 pub async fn gc(spec: &RepoSpec, policy: &GcPolicy, protect: &[WorktreePath]) -> Result<GcReport> {
     let git = Git::new(spec.root.clone()).with_env(spec.env.clone());
     let root = canonical_or_self(spec.root.as_path()).await;
-    // Listed worktree paths are canonical, so an absolute worktree root must be too: on macOS a
-    // root under `/var` or `/tmp` is reported under `/private`.
-    let worktree_root = if spec.worktree_root().is_absolute() {
-        canonical_or_self(spec.worktree_root()).await
-    } else {
-        spec.worktree_root().to_path_buf()
-    };
+    // Listed worktree paths are canonical, so the resolved worktree root must be too: on macOS a
+    // root under `/var` or `/tmp` is reported under `/private`, and a relative worktree root may
+    // itself be a symlink.
+    let worktree_root = canonical_or_self(&root.join(spec.worktree_root())).await;
     let listed = git.list_worktrees().await?;
 
     let mut protected: Vec<PathBuf> = Vec::with_capacity(protect.len());
@@ -141,41 +138,43 @@ pub async fn gc(spec: &RepoSpec, policy: &GcPolicy, protect: &[WorktreePath]) ->
                 .push((path.clone(), format!("younger than {}s", seconds.get())));
             continue;
         }
-        let worktree_git = Git::new(RepoRoot::new(path.as_path())?).with_env(spec.env.clone());
-        let merged = git
-            // Fully qualified: a tag or stray ref spelled like either branch must not decide
-            // whether unmerged work is deleted.
-            .is_ancestor(
-                &Revision::new(format!("refs/heads/{}", branch.as_str()))?,
-                &Revision::new(format!("refs/heads/{base_branch}"))?,
-            )
-            .await?;
         if policy.force {
             // Force removes dirty worktrees and unmerged branches.
-        } else if policy.reap_merged {
-            if !merged {
-                report
-                    .skipped
-                    .push((path, "branch is not merged into the base".to_owned()));
-                continue;
-            }
-            let tracked_dirty = !worktree_git.tracked_status().await?.is_empty();
-            if tracked_dirty {
-                report
-                    .skipped
-                    .push((path, "tracked changes in the worktree".to_owned()));
-                continue;
-            }
         } else {
-            let dirty = !worktree_git.status().await?.is_empty();
-            if dirty || !merged {
-                let reason = if dirty {
-                    "dirty worktree"
-                } else {
-                    "branch is not merged into the base"
-                };
-                report.skipped.push((path, reason.to_owned()));
-                continue;
+            let worktree_git = Git::new(RepoRoot::new(path.as_path())?).with_env(spec.env.clone());
+            let merged = git
+                // Fully qualified: a tag or stray ref spelled like either branch must not decide
+                // whether unmerged work is deleted.
+                .is_ancestor(
+                    &Revision::new(format!("refs/heads/{}", branch.as_str()))?,
+                    &Revision::new(format!("refs/heads/{base_branch}"))?,
+                )
+                .await?;
+            if policy.reap_merged {
+                if !merged {
+                    report
+                        .skipped
+                        .push((path, "branch is not merged into the base".to_owned()));
+                    continue;
+                }
+                let tracked_dirty = !worktree_git.tracked_status().await?.is_empty();
+                if tracked_dirty {
+                    report
+                        .skipped
+                        .push((path, "tracked changes in the worktree".to_owned()));
+                    continue;
+                }
+            } else {
+                let dirty = !worktree_git.status().await?.is_empty();
+                if dirty || !merged {
+                    let reason = if dirty {
+                        "dirty worktree"
+                    } else {
+                        "branch is not merged into the base"
+                    };
+                    report.skipped.push((path, reason.to_owned()));
+                    continue;
+                }
             }
         }
         if policy.dry_run {

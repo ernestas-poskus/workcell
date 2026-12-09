@@ -911,3 +911,85 @@ async fn a_tag_spelled_like_the_branch_is_never_merged_in_its_place() {
     assert!(root.join("feature.txt").is_file());
     assert!(!root.join("decoy.txt").exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn config_digests_refuse_a_fifo_without_blocking() {
+    let (dir, root) = repo();
+    let git = runner(&root);
+    let path = dir.path().join("tree");
+    git.worktree_add(
+        &branch("tree-fifo"),
+        &worktree_path(&path),
+        &git.rev_parse(&revision("main")).await.expect("base"),
+    )
+    .await
+    .expect("add");
+    let worktree_git = runner(&path);
+    let git_dir = worktree_git
+        .git_directories()
+        .await
+        .expect("dirs")
+        .git_dir
+        .as_path()
+        .to_path_buf();
+    let config = git_dir.join("config.worktree");
+    let status = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&config)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        worktree_git.worktree_config_digest(),
+    )
+    .await
+    .expect("worktree_config_digest must not block on a FIFO");
+    assert!(result.is_err(), "{result:?}");
+}
+
+#[tokio::test]
+async fn rebase_skips_an_already_applied_commit() {
+    let (_dir, root) = repo();
+    support::checkout_new(&root, "feature");
+    support::commit(&root, "same.txt", "identical\n");
+    support::commit(&root, "extra.txt", "extra\n");
+    support::checkout(&root, "main");
+    support::commit(&root, "same.txt", "identical\n");
+    support::checkout(&root, "feature");
+
+    let git = runner(&root);
+    git.rebase(&revision("main")).await.expect("rebase");
+    assert!(root.join("same.txt").is_file());
+    assert!(root.join("extra.txt").is_file());
+}
+
+#[tokio::test]
+async fn commit_all_honors_git_author_environment_variables() {
+    let (_dir, root) = repo();
+    let mut custom_env = env();
+    custom_env.insert("GIT_AUTHOR_NAME".to_owned(), "Alice Author".to_owned());
+    custom_env.insert(
+        "GIT_AUTHOR_EMAIL".to_owned(),
+        "alice@example.invalid".to_owned(),
+    );
+    custom_env.insert("GIT_COMMITTER_NAME".to_owned(), "Bob Committer".to_owned());
+    custom_env.insert(
+        "GIT_COMMITTER_EMAIL".to_owned(),
+        "bob@example.invalid".to_owned(),
+    );
+    let git = Git::new(repo_root(&root)).with_env(custom_env.into());
+    std::fs::write(root.join("author.txt"), "hi\n").expect("write");
+    git.commit_all("test author")
+        .await
+        .expect("commit")
+        .expect("created");
+
+    let repo = git2::Repository::open(&root).expect("open");
+    let head = repo.head().expect("head").peel_to_commit().expect("commit");
+    assert_eq!(head.author().name().ok(), Some("Alice Author"));
+    assert_eq!(head.author().email().ok(), Some("alice@example.invalid"));
+    assert_eq!(head.committer().name().ok(), Some("Bob Committer"));
+    assert_eq!(head.committer().email().ok(), Some("bob@example.invalid"));
+}

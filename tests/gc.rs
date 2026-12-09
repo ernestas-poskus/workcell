@@ -426,3 +426,36 @@ async fn gc_never_collects_the_integration_checkout() {
         "refs/heads/agent/integration"
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_relative_worktree_root_behind_a_symlink_is_collected() {
+    let (dir, root) = repo();
+    let real = dir.path().join("real-trees");
+    std::fs::create_dir(&real).expect("trees");
+    std::os::unix::fs::symlink(&real, root.join(".worktrees")).expect("symlink");
+    let spec = spec(&root);
+    add_worktree(
+        &root,
+        "agent/merged",
+        &root.join(".worktrees/merged"),
+        false,
+    );
+
+    let report = gc(
+        &spec,
+        &GcPolicy {
+            dry_run: true,
+            ..GcPolicy::default()
+        },
+        &[],
+    )
+    .await
+    .expect("dry run");
+
+    assert_eq!(
+        report.planned.len(),
+        1,
+        "the merged worktree behind a relative symlinked root must be found: {report:?}"
+    );
+}
