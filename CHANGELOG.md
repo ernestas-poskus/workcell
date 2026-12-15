@@ -7,6 +7,8 @@
 - `Git::default_branch` and `RepoSpec::detect_base_branch` find the default branch: the target of
   `refs/remotes/<remote>/HEAD`, else a local `main`, else a local `master`. Nothing is fetched.
 - `Git::conflicted_paths` lists the paths with unresolved index conflicts.
+- `RepoSpec::rebase_path` rebases a worktree's branch onto the base inside the worktree and returns
+  a `Rebase`, so a caller can verify before landing.
 - `RepoSpec::land` rebases a worktree's branch onto the base inside the worktree, then
   fast-forwards the integration checkout to the rebased head. A conflict aborts the rebase and is
   returned as `Landing::Conflict` with the conflicted paths; the base and branch are untouched.

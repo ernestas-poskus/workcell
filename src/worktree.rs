@@ -136,6 +136,25 @@ pub struct Removal {
     pub branch_deleted: bool,
 }
 
+/// The outcome of [`RepoSpec::rebase_path`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+#[must_use]
+pub enum Rebase {
+    /// The branch now sits on the base.
+    Rebased {
+        /// The branch head before the rebase, to restore if the result is rejected.
+        before: CommitId,
+        /// The rebased branch head.
+        head: CommitId,
+    },
+    /// The rebase hit conflicts and was aborted; the branch is unchanged.
+    Conflict {
+        /// The conflicted paths, sorted.
+        paths: Vec<RelativePath>,
+    },
+}
+
 /// The outcome of [`RepoSpec::land`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -472,8 +491,37 @@ impl RepoSpec {
         })
     }
 
-    /// Land a worktree's branch on the base branch: rebase it onto the base inside the worktree,
-    /// then fast-forward the integration checkout to the rebased head.
+    /// Rebase the branch checked out at `path` onto the base branch, inside that worktree.
+    ///
+    /// A conflict is aborted and returned as [`Rebase::Conflict`]; the branch keeps its
+    /// original head. On success nothing outside the worktree has moved yet, so the caller can
+    /// verify the rebased branch before [`Git::merge_ff_only_to`] lands it.
+    ///
+    /// # Errors
+    ///
+    /// A Git failure other than a rebase conflict.
+    pub async fn rebase_path(&self, path: &WorktreePath) -> Result<Rebase> {
+        let inside = Git::new(RepoRoot::new(path.as_path())?).with_env(self.env.clone());
+        let base = Revision::new(format!("refs/heads/{}", self.base_branch.as_str()))?;
+        let head = Revision::new("HEAD")?;
+        let before = inside.rev_parse(&head).await?;
+        if let Err(error) = inside.rebase(&base).await {
+            let paths = inside.conflicted_paths().await.unwrap_or_default();
+            let _ = inside.rebase_abort().await;
+            if paths.is_empty() {
+                return Err(error);
+            }
+            return Ok(Rebase::Conflict { paths });
+        }
+        let after = inside.rev_parse(&head).await?;
+        Ok(Rebase::Rebased {
+            before,
+            head: after,
+        })
+    }
+
+    /// Land a worktree's branch on the base branch: [`RepoSpec::rebase_path`], then fast-forward
+    /// the integration checkout to the rebased head.
     ///
     /// The integration checkout must have the base branch checked out. A rebase conflict is
     /// aborted and returned as [`Landing::Conflict`], leaving the worktree on its original branch
@@ -543,18 +591,13 @@ impl RepoSpec {
                 ),
             });
         }
-        let base = Revision::new(format!("refs/heads/{}", self.base_branch.as_str()))?;
-        if let Err(error) = inside.rebase(&base).await {
-            let paths = inside.conflicted_paths().await.unwrap_or_default();
-            let _ = inside.rebase_abort().await;
-            if paths.is_empty() {
-                return Err(error);
+        match self.rebase_path(&worktree.path).await? {
+            Rebase::Conflict { paths } => Ok(Landing::Conflict { paths }),
+            Rebase::Rebased { head, .. } => {
+                root_git.merge_ff_only_to(&head).await?;
+                Ok(Landing::Landed { head })
             }
-            return Ok(Landing::Conflict { paths });
         }
-        let head = inside.rev_parse(&Revision::new("HEAD")?).await?;
-        root_git.merge_ff_only_to(&head).await?;
-        Ok(Landing::Landed { head })
     }
 
     /// The repository's default branch, as [`Git::default_branch`] resolves it for this spec.
