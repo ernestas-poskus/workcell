@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use git2::Repository;
 
-use super::{Git, canonical, git_error, open, path_from_bytes, typed_commit_id};
+use super::{Git, canonical, git_error, open, path_from_bytes, resolve_commit, typed_commit_id};
 use crate::error::{Error, Result};
-use crate::types::{CommitId, GitCommonDirectory, GitOperation, RelativePath, RepoRoot};
+use crate::types::{CommitId, GitCommonDirectory, GitOperation, RelativePath, RepoRoot, Revision};
 
 /// Where a directory sits inside a working tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +94,17 @@ pub mod blocking {
     pub fn is_tracked(root: &RepoRoot, path: &RelativePath) -> Result<bool> {
         let repo = open(root.as_path())?;
         tracked(&repo, path)
+    }
+
+    /// [`Git::rev_parse`] on the calling thread: the commit `rev` resolves to in the working tree
+    /// at `root` (`git rev-parse --verify <rev>^{commit}`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Git`] when `root` is not a working tree or `rev` does not resolve to a commit.
+    pub fn rev_parse(root: &RepoRoot, rev: &Revision) -> Result<CommitId> {
+        let repo = open(root.as_path())?;
+        typed_commit_id(resolve_commit(&repo, rev.as_str())?.id())
     }
 
     /// The commit checked out at `root`, when `root` is a repository with a born `HEAD`.

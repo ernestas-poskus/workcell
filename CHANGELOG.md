@@ -5,7 +5,8 @@
 - **Breaking:** `WorktreeEntry` is `#[non_exhaustive]` and gains `head`, `locked` and `prunable`.
 - `Git::discover` (and `git::blocking::discover`) finds the working tree containing any
   directory, with its prefix and common Git directory (`Discovered::main_root` for the main
-  checkout). `blocking::is_tracked` and `blocking::head` serve synchronous callers.
+  checkout). `blocking::is_tracked`, `blocking::rev_parse` and `blocking::head` serve synchronous
+  callers.
 - `Git::status_entries` reports each changed path with its staged and unstaged `ChangeKind`,
   untracked files one by one and no rename detection.
 - `Git::is_ignored`, `Git::is_tracked`, `Git::index_entries`, `Git::stage_paths` (exact paths,

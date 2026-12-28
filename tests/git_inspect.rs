@@ -159,6 +159,26 @@ fn blocking_is_tracked_answers_for_files_and_directories() {
     assert!(!local, "an untracked file is not tracked");
 }
 
+#[test]
+fn blocking_rev_parse_resolves_branches_and_rejects_missing_ones() {
+    let (_dir, root) = repo();
+    let head = support::commit(&root, "README.md", "base\n");
+    let repo_root = RepoRoot::new(&root).expect("root");
+
+    let resolved = blocking::rev_parse(&repo_root, &revision("HEAD")).expect("HEAD resolves");
+    let missing = blocking::rev_parse(&repo_root, &revision("refs/heads/absent"));
+
+    assert_eq!(
+        resolved,
+        commit_id(head),
+        "HEAD resolves to the commit just made"
+    );
+    assert!(
+        missing.is_err(),
+        "a missing branch does not resolve: {missing:?}"
+    );
+}
+
 #[tokio::test]
 async fn stage_paths_stages_exactly_the_named_files_and_deletions() {
     let (_dir, root) = repo();
