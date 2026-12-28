@@ -416,6 +416,10 @@ string_newtype!(
 );
 string_newtype!(Revision, "A Git revision expression.");
 string_newtype!(CommitId, "A 40- or 64-hex object id.");
+string_newtype!(
+    ObjectId,
+    "A 40- or 64-hex id of any Git object (blob, tree, commit)."
+);
 string_newtype!(Digest, "A 64-character lowercase hex digest.");
 string_newtype!(
     WorktreeName,
@@ -526,6 +530,21 @@ impl CommitId {
         {
             return Err(Error::Config {
                 detail: format!("invalid commit id: {value}"),
+            });
+        }
+        Ok(Self(value.to_ascii_lowercase()))
+    }
+}
+
+impl ObjectId {
+    /// Validate an object id.
+    pub fn new(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        if !(value.len() == 40 || value.len() == 64)
+            || !value.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(Error::Config {
+                detail: format!("invalid object id: {value}"),
             });
         }
         Ok(Self(value.to_ascii_lowercase()))

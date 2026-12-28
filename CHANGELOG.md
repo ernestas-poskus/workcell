@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Breaking:** `WorktreeEntry` is `#[non_exhaustive]` and gains `head`, `locked` and `prunable`.
+- `Git::discover` (and `git::blocking::discover`) finds the working tree containing any
+  directory, with its prefix and common Git directory (`Discovered::main_root` for the main
+  checkout). `blocking::is_tracked` and `blocking::head` serve synchronous callers.
+- `Git::status_entries` reports each changed path with its staged and unstaged `ChangeKind`,
+  untracked files one by one and no rename detection.
+- `Git::is_ignored`, `Git::is_tracked`, `Git::index_entries`, `Git::stage_paths` (exact paths,
+  deletions included) and `Git::checkout_index_paths` (`git checkout -- <paths>`).
+- `Git::changed_files_with` and `Git::numstat` compare two trees (or the empty tree) with
+  `CompareOptions` for rename detection and submodule changes.
+- `Git::merge_commit_or_abort` merges one commit with an explicit message and never
+  fast-forwards; a conflict restores the checkout and is returned as `MergeOutcome::Conflict`.
+  `Git::merge_in_progress` reports a pending merge.
+- `Git::commit_summary`, `Git::commit_parents`, `Git::first_parent_walk`, `Git::tree_entries` and
+  `Git::read_blobs` read commits, first-parent history, trees and blob bytes. `ObjectId` names any
+  Git object.
+
 - `RepoSpec::remove_checked` (and `remove_path`, for a bare path and branch) removes a worktree and its branch and returns a `Removal` saying what
   existed, instead of swallowing every error as `remove` does. A path Git does not list is refused.
 - `Git::default_branch` and `RepoSpec::detect_base_branch` find the default branch: the target of

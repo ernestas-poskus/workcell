@@ -34,6 +34,17 @@ use sha2::{Digest as Sha256Digest, Sha256};
 use tokio::task;
 
 mod auth;
+mod compare;
+mod discover;
+mod index;
+mod landing;
+mod objects;
+
+pub use compare::{CompareOptions, NumStat};
+pub use discover::{Discovered, blocking};
+pub use index::{ChangeKind, IndexEntry, StatusEntry};
+pub use landing::MergeOutcome;
+pub use objects::{CommitParents, CommitSummary, TreeEntry, TreeEntryKind};
 
 use crate::error::{Error, Result};
 use crate::types::{
@@ -70,13 +81,20 @@ pub struct Diff {
     pub truncated_from: Option<ByteSize>,
 }
 
-/// One worktree entry.
+/// One worktree entry (`git worktree list --porcelain`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WorktreeEntry {
     /// The worktree's path.
     pub path: WorktreePath,
     /// Its checked-out branch, when one is checked out.
     pub branch: Option<BranchName>,
+    /// Its checked-out commit, when its `HEAD` is born and readable.
+    pub head: Option<CommitId>,
+    /// Whether the worktree is locked (`git worktree lock`); the main working tree never is.
+    pub locked: bool,
+    /// Whether `git worktree prune` would remove it: its directory or Git link is gone.
+    pub prunable: bool,
 }
 
 /// The Git directories of one checkout.
@@ -580,6 +598,11 @@ impl Git {
                 entries.push(WorktreeEntry {
                     path: WorktreePath::new(canonical(workdir))?,
                     branch: branch.map(BranchName::new).transpose()?,
+                    head: head_commit(&repo)
+                        .ok()
+                        .and_then(|commit| typed_commit_id(commit.id()).ok()),
+                    locked: false,
+                    prunable: false,
                 });
             }
             let names = worktree_names(&repo, GitOperation::ListWorktrees)?;
@@ -587,20 +610,27 @@ impl Git {
                 let worktree = repo
                     .find_worktree(&name)
                     .map_err(|error| git_error(GitOperation::ListWorktrees, error))?;
-                let branch =
-                    Repository::open_from_worktree(&worktree)
-                        .ok()
-                        .and_then(|repository| {
-                            let head = repository.head().ok()?;
-                            if head.is_branch() {
-                                head.shorthand().ok().map(str::to_owned)
-                            } else {
-                                None
-                            }
-                        });
+                let opened = Repository::open_from_worktree(&worktree).ok();
+                let branch = opened.as_ref().and_then(|repository| {
+                    let head = repository.head().ok()?;
+                    if head.is_branch() {
+                        head.shorthand().ok().map(str::to_owned)
+                    } else {
+                        None
+                    }
+                });
+                let head = opened
+                    .as_ref()
+                    .and_then(|repository| head_commit(repository).ok())
+                    .and_then(|commit| typed_commit_id(commit.id()).ok());
+                let locked =
+                    !matches!(worktree.is_locked(), Ok(git2::WorktreeLockStatus::Unlocked));
                 entries.push(WorktreeEntry {
                     path: WorktreePath::new(canonical(worktree.path()))?,
                     branch: branch.map(BranchName::new).transpose()?,
+                    head,
+                    locked,
+                    prunable: worktree.validate().is_err(),
                 });
             }
             Ok(entries)
